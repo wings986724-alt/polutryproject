@@ -280,6 +280,7 @@ export default function HenCombTrackingPage() {
   useEffect(() => {
     if (!streamUrl || streamMode !== 'video') return
     const activeBackendUrl = getTrackerBaseUrl()
+    let seenActive = false
     const interval = setInterval(async () => {
       try {
         const resp = await fetch(`${activeBackendUrl}/stream_count`, { cache: 'no-store' })
@@ -290,8 +291,11 @@ export default function HenCombTrackingPage() {
           if (data.live_count !== undefined) {
             setVisibleCount(data.live_count)
           }
-          // Detect video completion via backend flag (more reliable than onError for MJPEG)
-          if (data.is_streaming === false && currentSessionSource === 'UPLOADED_VIDEO' && !videoComplete) {
+          if (data.is_streaming === true) {
+            seenActive = true
+          }
+          // Detect video completion via backend flag only after active streaming was observed
+          if (data.is_streaming === false && seenActive && currentSessionSource === 'UPLOADED_VIDEO' && !videoComplete) {
             setVideoComplete(true)
           }
         }
@@ -455,14 +459,15 @@ export default function HenCombTrackingPage() {
   const startCloudUpload = async (file: File) => {
     setShowUploadChoiceModal(false)
     setErrorMsg(null)
+    setStreamUrl(null)
     setStreamMode('video')
     setStreamError(false)
     setVideoComplete(false)
 
-    // Reset counts on backend so new video starts fresh from 0
+    // Reset counts on backend synchronously so previous stream cannot race new upload
     const activeBackendUrl = getTrackerBaseUrl()
     try {
-      fetch(`${activeBackendUrl}/reset`, { method: 'POST' }).catch(() => { })
+      await fetch(`${activeBackendUrl}/reset`, { method: 'POST' }).catch(() => { })
     } catch (e) { }
     setTotalCount(0)
     setVisibleCount(0)

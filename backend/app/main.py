@@ -170,8 +170,8 @@ async def api_version():
     return {
         "status": "healthy",
         "version": settings.APP_VERSION,
-        "build": "railway_comb_parity_v4_lowmem",
-        "deploy_time": "2026-12-11T11:45:00+05:30",
+        "build": "railway_comb_parity_v5_exact",
+        "deploy_time": "2026-12-11T12:58:00+05:30",
     }
 
 

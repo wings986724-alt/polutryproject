@@ -480,7 +480,7 @@ def _sync_generate_frames(video_source, ref_settings=None):
     last_ai_done_fidx = 0
     ai_update_gap = 6
 
-    if is_live or is_recording_cache:
+    if is_live:
         def ai_worker_proc():
             nonlocal ai_frame, ai_frame_idx, ai_results, ai_result_fidx, ai_busy, ai_running, poultry_confirmed_in_video
             while ai_running and active_stream_session_id == my_session_id:
@@ -680,25 +680,39 @@ def _sync_generate_frames(video_source, ref_settings=None):
 
             prev_gray = gray
 
-            # 2. Integrate fresh YOLO comb detections (non-blocking 1.0x real-time speed with pan-lag compensation)
-            # Match localhost deterministic cadence on uncached video without starving Railway CPU
-            if is_recording_cache and last_ai_sent_fidx >= 1 and (f_idx - last_ai_sent_fidx) >= 4:
-                wait_start = time.time()
-                while active_stream_session_id == my_session_id:
-                    with ai_lock:
-                        ready_now = (ai_results is not None) or (not ai_busy and ai_frame is None)
-                    if ready_now or (time.time() - wait_start) >= 0.20:
-                        break
-                    time.sleep(0.004)
-                start_wall += (time.time() - wait_start)
-
+            # 2. Integrate fresh YOLO comb detections:
+            # - Cached videos: replay deterministic cached detections
+            # - Uncached uploaded videos (first pass): run frame-exact synchronous AI every 5 frames
+            #   so Localhost and Railway detect the EXACT same frames with zero pan-lag drift
+            # - Live camera: non-blocking async AI worker with pan-lag compensation
             fresh = None
             lag_dx, lag_dy = 0.0, 0.0
             if not is_recording_cache and video_cache is not None and str(f_idx) in video_cache:
                 fresh = video_cache[str(f_idx)]
                 ai_update_gap = max(1, f_idx - last_ai_done_fidx)
                 last_ai_done_fidx = f_idx
-            elif is_live or is_recording_cache:
+            elif is_recording_cache:
+                if f_idx == 1 or (f_idx - last_ai_done_fidx) >= 5:
+                    t_ai0 = time.time()
+                    try:
+                        fresh = extract_combs(
+                            frame,
+                            conf_thresh=0.045,
+                            allow_rescue_fallback=poultry_confirmed_in_video,
+                        )
+                    except Exception:
+                        fresh = []
+                    start_wall += (time.time() - t_ai0)
+                    if any(float(d.get("conf", 0.0)) != 0.55 for d in fresh):
+                        poultry_confirmed_in_video = True
+                    if video_cache is not None:
+                        video_cache[str(f_idx)] = [
+                            {'box': list(d['box']), 'center': list(d['center']), 'conf': float(d['conf']), 'comb_px': int(d.get('comb_px', 0))}
+                            for d in fresh
+                        ]
+                    ai_update_gap = max(1, f_idx - last_ai_done_fidx)
+                    last_ai_done_fidx = f_idx
+            elif is_live:
                 with ai_lock:
                     if ai_results is not None:
                         fresh = ai_results
@@ -916,10 +930,9 @@ def _sync_generate_frames(video_source, ref_settings=None):
                         if tentative_hens[tid]["lost"] >= 4:
                             del tentative_hens[tid]
 
-            # 3. Dispatch crisp frame when AI worker is ready (4-frame deterministic cadence for video parity & low CPU)
-            if is_live or is_recording_cache:
-                dispatch_gap = 2 if is_live else 4
-                if (f_idx - last_ai_sent_fidx) >= dispatch_gap:
+            # 3. Dispatch crisp frame when AI worker is ready (live camera only)
+            if is_live:
+                if (f_idx - last_ai_sent_fidx) >= 2:
                     with ai_lock:
                         if not ai_busy and ai_frame is None:
                             ai_frame = frame.copy()
