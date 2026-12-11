@@ -100,15 +100,21 @@ def live_frame(
     return result
 
 @router.post("/reset")
-def reset_tracking():
+def reset_tracking(sid: Optional[str] = Query(None)):
     global global_live_tracker
     if global_live_tracker is not None:
         global_live_tracker.reset_state()
     if flask_app:
-        flask_app.current_total_count = 0
-        flask_app.current_live_count = 0
-        flask_app.is_video_streaming = True
-        flask_app.active_stream_session_id = getattr(flask_app, 'active_stream_session_id', 0) + 1
+        if sid:
+            reg = getattr(flask_app, 'stream_registry', None)
+            if isinstance(reg, dict):
+                cur_gen = int(reg.get(sid, {}).get("gen", 0)) + 1
+                reg[sid] = {"gen": cur_gen, "count": 0, "live_count": 0, "is_streaming": True}
+        else:
+            flask_app.current_total_count = 0
+            flask_app.current_live_count = 0
+            flask_app.is_video_streaming = True
+            flask_app.active_stream_session_id = getattr(flask_app, 'active_stream_session_id', 0) + 1
     return {"success": True}
 
 # ─── Flask Legacy Integration for Hen Comb Tracking ────────────────────────────
@@ -302,18 +308,27 @@ def tracker_health():
     return {"status": "ok", "tracker": "online"}
 
 @router.get("/stream_count")
-async def tracker_stream_count():
+async def tracker_stream_count(sid: Optional[str] = Query(None)):
     count = 0
     live = 0
     is_streaming = True
     if flask_app:
+        reg = getattr(flask_app, 'stream_registry', None)
+        if sid and isinstance(reg, dict) and sid in reg:
+            entry = reg[sid]
+            return {
+                "success": True,
+                "count": entry.get("count", 0),
+                "live_count": entry.get("live_count", 0),
+                "is_streaming": entry.get("is_streaming", True),
+            }
         count = getattr(flask_app, 'current_total_count', 0)
         live = getattr(flask_app, 'current_live_count', 0)
         is_streaming = getattr(flask_app, 'is_video_streaming', True)
     return {"success": True, "count": count, "live_count": live, "is_streaming": is_streaming}
 
 @router.get("/stream_video/{filename:path}")
-def stream_video_file(filename: str):
+def stream_video_file(filename: str, sid: Optional[str] = Query(None)):
     import urllib.parse
     import re
     clean_filename = urllib.parse.unquote(filename)
@@ -401,7 +416,7 @@ def stream_video_file(filename: str):
         "Access-Control-Allow-Origin": "*",
     }
     return StreamingResponse(
-        flask_app._sync_generate_frames(filepath, ref),
+        flask_app._sync_generate_frames(filepath, ref, sid=sid),
         media_type='multipart/x-mixed-replace; boundary=frame',
         headers=stream_headers
     )

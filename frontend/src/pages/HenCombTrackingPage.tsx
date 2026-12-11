@@ -48,6 +48,7 @@ export default function HenCombTrackingPage() {
   const [backendPingStatus, setBackendPingStatus] = useState<'checking' | 'online' | 'sleeping' | 'offline' | null>(null)
 
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const clientSidRef = useRef<string>(`tab_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`)
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
   const recordedChunksRef = useRef<Blob[]>([])
   const recordingTimerRef = useRef<any>(null)
@@ -207,7 +208,7 @@ export default function HenCombTrackingPage() {
   // Auto-connect initial reference stream so page immediately displays live AI comb tracking like Localhost
   useEffect(() => {
     const activeBackendUrl = getTrackerBaseUrl()
-    setStreamUrl(`${activeBackendUrl}/stream_video/DJI_20260911155924_0026_S.MP4?t=${Date.now()}`)
+    setStreamUrl(`${activeBackendUrl}/stream_video/DJI_20260911155924_0026_S.MP4?t=${Date.now()}&sid=${clientSidRef.current}`)
     setStreamMode('video')
     setCurrentSessionSource('DEMO_VIDEO')
     setCurrentVideoFilename('DJI_20260911155924_0026_S.MP4')
@@ -283,7 +284,7 @@ export default function HenCombTrackingPage() {
     let seenActive = false
     const interval = setInterval(async () => {
       try {
-        const resp = await fetch(`${activeBackendUrl}/stream_count`, { cache: 'no-store' })
+        const resp = await fetch(`${activeBackendUrl}/stream_count?sid=${encodeURIComponent(clientSidRef.current)}`, { cache: 'no-store' })
         const data = await resp.json()
         if (data && data.success) {
           setIsStreamLoading(false)
@@ -467,7 +468,7 @@ export default function HenCombTrackingPage() {
     // Reset counts on backend synchronously so previous stream cannot race new upload
     const activeBackendUrl = getTrackerBaseUrl()
     try {
-      await fetch(`${activeBackendUrl}/reset`, { method: 'POST' }).catch(() => { })
+      await fetch(`${activeBackendUrl}/reset?sid=${encodeURIComponent(clientSidRef.current)}`, { method: 'POST' }).catch(() => { })
     } catch (e) { }
     setTotalCount(0)
     setVisibleCount(0)
@@ -486,7 +487,7 @@ export default function HenCombTrackingPage() {
         setActiveLoadingCard(null)
         setUploadProgress(null)
         setUploadStatusText(null)
-        setStreamUrl(`${activeBackendUrl}/stream_video/${encodeURIComponent(checkData.filename)}?t=${Date.now()}`)
+        setStreamUrl(`${activeBackendUrl}/stream_video/${encodeURIComponent(checkData.filename)}?t=${Date.now()}&sid=${clientSidRef.current}`)
         if (fileInputRef.current) fileInputRef.current.value = ''
         return
       }
@@ -546,7 +547,7 @@ export default function HenCombTrackingPage() {
       setActiveLoadingCard(null)
       setUploadProgress(null)
       setUploadStatusText(null)
-      setStreamUrl(`${activeBackendUrl}/stream_video/${encodeURIComponent(targetFilename)}?t=${Date.now()}`)
+      setStreamUrl(`${activeBackendUrl}/stream_video/${encodeURIComponent(targetFilename)}?t=${Date.now()}&sid=${clientSidRef.current}`)
       if (fileInputRef.current) fileInputRef.current.value = ''
     } catch (err: any) {
       console.error('Video upload error:', err)
@@ -594,13 +595,13 @@ export default function HenCombTrackingPage() {
     setCurrentSessionSource('DEMO_VIDEO')
     setCurrentVideoFilename('DJI_20260911155924_0026_S.MP4')
     try {
-      fetch(`${getTrackerBaseUrl()}/reset`, { method: 'POST' }).catch(() => { })
+      fetch(`${getTrackerBaseUrl()}/reset?sid=${encodeURIComponent(clientSidRef.current)}`, { method: 'POST' }).catch(() => { })
     } catch (e) { }
     setTotalCount(0)
     setVisibleCount(0)
     const activeBackendUrl = getTrackerBaseUrl()
     setIsStreamLoading(false)
-    setStreamUrl(`${activeBackendUrl}/stream_video/DJI_20260911155924_0026_S.MP4?t=${Date.now()}`)
+    setStreamUrl(`${activeBackendUrl}/stream_video/DJI_20260911155924_0026_S.MP4?t=${Date.now()}&sid=${clientSidRef.current}`)
     setStreamMode('video')
   }
 
@@ -2675,7 +2676,7 @@ export default function HenCombTrackingPage() {
                               setStreamUrl(prev => {
                                 if (!prev) return prev
                                 const base = prev.split('?')[0]
-                                return `${base}?t=${Date.now()}`
+                                return `${base}?t=${Date.now()}&sid=${clientSidRef.current}`
                               })
                             }, 1500)
                           }

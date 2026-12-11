@@ -142,6 +142,8 @@ def center_of(box):
 import threading
 
 active_stream_session_id = 0
+stream_registry = {}
+latest_stream_sid = None
 
 def generate_frames(video_path):
     return _sync_generate_frames(video_path, None)
@@ -149,18 +151,50 @@ def generate_frames(video_path):
 def generate_frames_with_ref(video_source, ref_settings):
     return _sync_generate_frames(video_source, ref_settings)
 
-def _sync_generate_frames(video_source, ref_settings=None):
-    global current_total_count, current_live_count, active_stream_session_id, is_video_streaming
+def _sync_generate_frames(video_source, ref_settings=None, sid=None):
+    global current_total_count, current_live_count, active_stream_session_id, is_video_streaming, latest_stream_sid
     import math
     import time
     import threading
     from pathlib import Path
 
-    active_stream_session_id += 1
     my_session_id = active_stream_session_id
-    current_total_count = 0
-    current_live_count = 0
-    is_video_streaming = True   # Stream starting
+    my_sid_gen = None
+    if sid:
+        my_sid_gen = int(stream_registry.get(sid, {}).get("gen", 0)) + 1
+        stream_registry[sid] = {"gen": my_sid_gen, "count": 0, "live_count": 0, "is_streaming": True}
+        latest_stream_sid = sid
+        if len(stream_registry) > 32:
+            for old_k in list(stream_registry.keys())[:-16]:
+                if old_k != sid:
+                    stream_registry.pop(old_k, None)
+    else:
+        active_stream_session_id += 1
+        my_session_id = active_stream_session_id
+        latest_stream_sid = None
+
+    local_total_count = 0
+    local_live_count = 0
+
+    def _is_stream_active():
+        if sid:
+            return stream_registry.get(sid, {}).get("gen") == my_sid_gen
+        return active_stream_session_id == my_session_id
+
+    def _publish_counts(total_val, live_val, streaming_val):
+        global current_total_count, current_live_count, is_video_streaming
+        if sid:
+            entry = stream_registry.get(sid)
+            if entry and entry.get("gen") == my_sid_gen:
+                entry["count"] = total_val
+                entry["live_count"] = live_val
+                entry["is_streaming"] = streaming_val
+        if (sid is None and active_stream_session_id == my_session_id) or (sid is not None and latest_stream_sid == sid):
+            current_total_count = total_val
+            current_live_count = live_val
+            is_video_streaming = streaming_val
+
+    _publish_counts(0, 0, True)
 
     active_model = get_tracking_model()
     is_live = video_source == 'camera' or str(video_source) == '0'
@@ -456,8 +490,9 @@ def _sync_generate_frames(video_source, ref_settings=None):
     except Exception as e:
         print(f"[TRACKER Frame 0 Note] {e}")
 
-    current_total_count = max(0, next_id - 1)
-    current_live_count = len(hens)
+    local_total_count = max(0, next_id - 1)
+    local_live_count = len(hens)
+    _publish_counts(local_total_count, local_live_count, True)
     poultry_confirmed_in_video = len(hens) >= 1
 
     # Enable 1ms high-precision timer on Windows so video NEVER stutters or drops frames
@@ -483,7 +518,7 @@ def _sync_generate_frames(video_source, ref_settings=None):
     if is_live:
         def ai_worker_proc():
             nonlocal ai_frame, ai_frame_idx, ai_results, ai_result_fidx, ai_busy, ai_running, poultry_confirmed_in_video
-            while ai_running and active_stream_session_id == my_session_id:
+            while ai_running and _is_stream_active():
                 img_to_run = None
                 run_fidx = 0
                 with ai_lock:
@@ -537,8 +572,8 @@ def _sync_generate_frames(video_source, ref_settings=None):
 
     try:
         while cap.isOpened():
-            if active_stream_session_id != my_session_id:
-                print(f"[STREAM] Stream #{my_session_id} superseded by #{active_stream_session_id}, exiting.")
+            if not _is_stream_active():
+                print(f"[STREAM] Stream sid={sid or my_session_id} superseded, exiting.")
                 break
 
             if start_wall is None:
@@ -548,7 +583,7 @@ def _sync_generate_frames(video_source, ref_settings=None):
 
             ret, frame = cap.read()
             if not ret:
-                print(f"[STREAM COMPLETED] Video completed 1 full pass ({f_idx} frames). Final Total Count: {current_total_count}")
+                print(f"[STREAM COMPLETED] Video completed 1 full pass ({f_idx} frames). Final Total Count: {local_total_count}")
                 if is_recording_cache and cache_path and video_cache:
                     try:
                         with open(cache_path, 'w') as cf:
@@ -560,11 +595,11 @@ def _sync_generate_frames(video_source, ref_settings=None):
 
                 # Video ended — freeze last frame for 1 second then stop cleanly.
                 # NO looping: 5-sec video plays 5 sec then stops.
-                is_video_streaming = False   # Signal frontend: video complete
+                _publish_counts(local_total_count, local_live_count, False)
                 try:
                     if 'frame_bytes' in locals() and frame_bytes:
                         for _ in range(10):   # ~1 second of last frame
-                            if active_stream_session_id != my_session_id:
+                            if not _is_stream_active():
                                 break
                             time.sleep(0.1)
                             yield (b'--frame\r\n'
@@ -692,7 +727,7 @@ def _sync_generate_frames(video_source, ref_settings=None):
                 ai_update_gap = max(1, f_idx - last_ai_done_fidx)
                 last_ai_done_fidx = f_idx
             elif is_recording_cache:
-                if f_idx == 1 or (f_idx - last_ai_done_fidx) >= 5:
+                if f_idx == 1 or (f_idx - last_ai_done_fidx) >= 6:
                     t_ai0 = time.time()
                     try:
                         fresh = extract_combs(
@@ -986,8 +1021,9 @@ def _sync_generate_frames(video_source, ref_settings=None):
             # Sort for stable rendering order
             render_hens.sort(key=lambda hid: hid)
 
-            current_live_count = len(render_hens)
-            current_total_count = max(0, next_id - 1)
+            local_live_count = len(render_hens)
+            local_total_count = max(0, next_id - 1)
+            _publish_counts(local_total_count, local_live_count, True)
 
             # 1.00x Real-Time Wall-Clock Sync:
             # Skip JPEG drawing/encoding/yielding for up to 2 catch-up frames if behind real-time,
@@ -1056,8 +1092,8 @@ def _sync_generate_frames(video_source, ref_settings=None):
             cv2.rectangle(display, (8, 12), (210, 78), (0, 0, 0), -1)
             cv2.rectangle(display, (8, 12), (210, 78), (0, 255, 0), 1)
             cv2.putText(display, f"TIME: {time_s:.1f}s / {total_sec:.1f}s", (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (220, 220, 220), 1, cv2.LINE_AA)
-            cv2.putText(display, f"LIVE COMBS: {current_live_count}", (14, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 255, 0), 2, cv2.LINE_AA)
-            cv2.putText(display, f"TOTAL COUNTED: {current_total_count}", (14, 68), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 215, 255), 2, cv2.LINE_AA)
+            cv2.putText(display, f"LIVE COMBS: {local_live_count}", (14, 48), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 255, 0), 2, cv2.LINE_AA)
+            cv2.putText(display, f"TOTAL COUNTED: {local_total_count}", (14, 68), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (0, 215, 255), 2, cv2.LINE_AA)
 
             ret2, buffer = cv2.imencode('.jpg', display, encode_param)
             frame_bytes = buffer.tobytes()
