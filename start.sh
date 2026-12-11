@@ -15,7 +15,7 @@ export YOLO_CONFIG_DIR="${YOLO_CONFIG_DIR:-/tmp/Ultralytics}"
 for py in /opt/venv/bin/python /app/.venv/bin/python /usr/local/bin/python3 python3 python; do
   if command -v "$py" >/dev/null 2>&1 && "$py" -c "import uvicorn" >/dev/null 2>&1; then
     echo "[START] Launching GioTag API with $py on port ${PORT:-8000}"
-    exec "$py" -m uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8000}" --workers "${WEB_CONCURRENCY:-1}"
+    exec "$py" -m uvicorn app.main:app --host 0.0.0.0 --port "${PORT:-8000}" --workers 1
   fi
 done
 

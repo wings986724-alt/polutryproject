@@ -17,11 +17,17 @@ if os.name == 'nt':
     except Exception:
         pass
 
+IS_CLOUD_ENV = bool(
+    os.environ.get("RENDER") == "true"
+    or os.environ.get("RAILWAY_ENVIRONMENT")
+    or os.environ.get("RAILWAY_SERVICE_NAME")
+    or os.environ.get("RAILWAY_PROJECT_ID")
+)
 import torch
 cpu_cores = os.cpu_count() or 4
-torch.set_num_threads(min(8, max(2, cpu_cores - 2)))
+torch.set_num_threads(2 if IS_CLOUD_ENV else min(8, max(2, cpu_cores - 2)))
 try:
-    torch.set_num_interop_threads(2)
+    torch.set_num_interop_threads(1 if IS_CLOUD_ENV else 2)
 except Exception:
     pass
 import numpy as np
@@ -111,7 +117,7 @@ def get_tracking_model():
         try:
             import onnxruntime as ort
             sess_opts = ort.SessionOptions()
-            sess_opts.intra_op_num_threads = min(4, os.cpu_count() or 2)
+            sess_opts.intra_op_num_threads = 2 if IS_CLOUD_ENV else min(4, os.cpu_count() or 2)
             sess_opts.inter_op_num_threads = 1
             sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
             try:
@@ -182,7 +188,7 @@ def _sync_generate_frames(video_source, ref_settings=None):
     if is_live:
         cap = cv2.VideoCapture(0, cv2.CAP_DSHOW) if os.name == 'nt' else cv2.VideoCapture(0)
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        if not cap.isOpened() or os.environ.get("RENDER") == "true":
+        if not cap.isOpened() or IS_CLOUD_ENV:
             fallback_demos = [
                 os.path.abspath(os.path.join(os.path.dirname(__file__), "backend", "demo_hen_video.mp4")),
                 os.path.abspath(os.path.join(os.path.dirname(__file__), "demo_hen_video.mp4")),
@@ -246,8 +252,8 @@ def _sync_generate_frames(video_source, ref_settings=None):
         return
 
     orig_h, orig_w = sample_frame.shape[:2]
-    is_cloud = os.environ.get("RENDER") == "true"
-    base_dim = 480 if is_cloud else 640
+    is_cloud = IS_CLOUD_ENV
+    base_dim = 640
     if orig_w >= orig_h:
         OUT_W = base_dim
         OUT_H = int(base_dim * (orig_h / float(orig_w))) // 2 * 2
@@ -527,14 +533,14 @@ def _sync_generate_frames(video_source, ref_settings=None):
                 finally:
                     with ai_lock:
                         ai_busy = False
-                time.sleep(0.012 if os.environ.get("RENDER") == "true" else 0.004)
+                time.sleep(0.002 if is_cloud else 0.004)
 
         threading.Thread(target=ai_worker_proc, daemon=True).start()
 
     f_idx = 0
     step_no = 0
     skipped_renders = 0
-    encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 48 if os.environ.get("RENDER") == "true" else 58]
+    encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 48 if is_cloud else 58]
     prev_gray = cv2.cvtColor(disp0, cv2.COLOR_BGR2GRAY)
     start_wall = None
     cum_pan_x = 0.0
@@ -595,7 +601,6 @@ def _sync_generate_frames(video_source, ref_settings=None):
             tent_ids = list(tentative_hens.keys())
             cam_dx, cam_dy = 0.0, 0.0
             if prev_gray is not None:
-                is_cloud = os.environ.get("RENDER") == "true"
                 hen_shifts = {hid: [] for hid in active_ids}
                 tent_shifts = {tid: [] for tid in tent_ids}
                 pts_in = []
@@ -693,6 +698,17 @@ def _sync_generate_frames(video_source, ref_settings=None):
             prev_gray = gray
 
             # 2. Integrate fresh YOLO comb detections (non-blocking 1.0x real-time speed with pan-lag compensation)
+            # On cloud/Railway CPUs, pace first-pass uncached video gently if AI is >4 frames behind
+            # so panning combs never travel too far between inferences to confirm (hits >= 2).
+            if is_recording_cache and last_ai_sent_fidx >= 1 and (f_idx - last_ai_sent_fidx) >= 4:
+                wait_start = time.time()
+                while True:
+                    with ai_lock:
+                        ready_now = (ai_results is not None) or (not ai_busy and ai_frame is None)
+                    if ready_now or (time.time() - wait_start) >= 0.45:
+                        break
+                    time.sleep(0.004)
+                start_wall += (time.time() - wait_start)
 
             fresh = None
             lag_dx, lag_dy = 0.0, 0.0
@@ -918,9 +934,9 @@ def _sync_generate_frames(video_source, ref_settings=None):
                         if tentative_hens[tid]["lost"] >= 4:
                             del tentative_hens[tid]
 
-            # 3. Dispatch crisp frame when 4-thread AI worker is ready (zero video block)
+            # 3. Dispatch crisp frame when AI worker is ready (zero video block on fast CPU)
             if is_live or is_recording_cache:
-                if (f_idx - last_ai_sent_fidx) >= 3:
+                if (f_idx - last_ai_sent_fidx) >= 2:
                     with ai_lock:
                         if not ai_busy and ai_frame is None:
                             ai_frame = frame.copy()

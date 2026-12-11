@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom'
 import { useTranslation } from 'react-i18next'
 import { Camera, Upload, RefreshCw, FileVideo, Maximize2, Minimize2, X, Video, Scan, CheckCircle2, Activity, Settings, Wifi, WifiOff, History, Trash2, Calendar, Clock, Film, Layers, Sparkles } from 'lucide-react'
 import { getTrackerBaseUrl, getApiBaseUrl, getBackendDisplayName, getSelectedBackendChoice, saveBackendSelection, BackendChoice, RAILWAY_BACKEND_URL, LOCALHOST_BACKEND_URL } from '../utils/apiUrl'
+import { formatISTDateParts } from '../utils/eggGeoStamp'
 
 export default function HenCombTrackingPage() {
   const { t } = useTranslation()
@@ -159,18 +160,16 @@ export default function HenCombTrackingPage() {
       totalDuration: number;
     }>()
 
-    const todayDateObj = new Date()
-    const todayFormatted = todayDateObj.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
-    const todayKey = todayDateObj.toISOString().slice(0, 10)
+    const todayIST = formatISTDateParts(new Date())
+    const todayFormatted = todayIST.dateStr
+    const todayKey = todayIST.dateKey
 
     let allTime = 0
 
     savedSessions.forEach((s) => {
-      const d = new Date(s.created_at)
-      const dateKey = isNaN(d.getTime()) ? 'Unknown' : d.toISOString().slice(0, 10)
-      const formattedDate = isNaN(d.getTime())
-        ? 'Unknown Date'
-        : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
+      const ist = formatISTDateParts(s.created_at)
+      const dateKey = ist.dateKey || 'Unknown'
+      const formattedDate = ist.dateStr || 'Unknown Date'
       const isToday = formattedDate === todayFormatted || dateKey === todayKey
 
       const count = Number(s.total_count) || 0
@@ -473,7 +472,7 @@ export default function HenCombTrackingPage() {
 
     // STEP 1: Direct Instant Check - if video already exists on server, start AI stream immediately with 0s loading!
     try {
-      const checkResp = await fetch(`${activeBackendUrl}/check_video/${encodeURIComponent(cleanName)}`)
+      const checkResp = await fetch(`${activeBackendUrl}/check_video/${encodeURIComponent(cleanName)}?size=${file.size}`)
       const checkData = await checkResp.json()
       if (checkData?.exists && checkData?.filename) {
         setCurrentSessionSource('UPLOADED_VIDEO')
@@ -3136,10 +3135,10 @@ export default function HenCombTrackingPage() {
                         <td style={{ padding: '16px 20px', whiteSpace: 'nowrap' }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontWeight: 700, color: '#0f172a' }}>
                             <Calendar size={15} color="#059669" />
-                            <span>{new Date(session.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}</span>
+                            <span>{formatISTDateParts(session.created_at).dateStr}</span>
                           </div>
                           <div style={{ fontSize: '0.78rem', color: '#64748b', marginLeft: 23, marginTop: 2 }}>
-                            {new Date(session.created_at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                            {formatISTDateParts(session.created_at).timeStr}
                           </div>
                         </td>
 
@@ -3270,9 +3269,9 @@ export default function HenCombTrackingPage() {
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 700, color: '#0f172a', fontSize: '0.88rem' }}>
                         <Calendar size={14} color="#059669" />
-                        <span>{new Date(session.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })}</span>
+                        <span>{formatISTDateParts(session.created_at).dateStr}</span>
                         <span style={{ fontSize: '0.75rem', color: '#64748b', fontWeight: 500 }}>
-                          {new Date(session.created_at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })}
+                          {formatISTDateParts(session.created_at).timeStr}
                         </span>
                       </div>
                       <span

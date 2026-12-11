@@ -4,7 +4,8 @@ import time
 import threading
 import queue
 import asyncio
-from fastapi import APIRouter, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect
+from typing import Optional
+from fastapi import APIRouter, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect, Query
 import tempfile
 
 from app.ai.optical_tracker import OpticalHenTracker
@@ -139,12 +140,21 @@ UPLOAD_DIR = (PROJECT_ROOT / "uploads").resolve()
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 @router.get("/check_video/{filename:path}")
-def tracker_check_video(filename: str):
+def tracker_check_video(filename: str, size: Optional[int] = Query(None)):
     import urllib.parse
     import re
     clean_filename = urllib.parse.unquote(filename).strip()
     sanitized_filename = re.sub(r'[^a-zA-Z0-9_.-]', '_', Path(clean_filename).name)
     base_name = Path(clean_filename).stem.lower()
+
+    def _size_matches(path_obj: Path) -> bool:
+        if size is None:
+            return True
+        try:
+            # Allow optimized copy (~diff) or exact raw upload size match
+            return path_obj.stat().st_size == size or path_obj.name.startswith("_opt_")
+        except Exception:
+            return False
 
     search_dirs = [
         UPLOAD_DIR,
@@ -162,7 +172,7 @@ def tracker_check_video(filename: str):
     for d in search_dirs:
         for fname in [clean_filename, sanitized_filename, f"_opt_{clean_filename}", f"_opt_{sanitized_filename}"]:
             p = (d / fname)
-            if p.exists() and p.is_file() and p.stat().st_size > 1000:
+            if p.exists() and p.is_file() and p.stat().st_size > 1000 and _size_matches(p):
                 dest = UPLOAD_DIR / p.name
                 if not dest.exists() or dest.stat().st_size != p.stat().st_size:
                     try:
@@ -181,7 +191,7 @@ def tracker_check_video(filename: str):
             continue
         try:
             for item in d.iterdir():
-                if item.is_file() and item.suffix.lower() in ['.mp4', '.avi', '.mov', '.mkv'] and item.stat().st_size > 1000:
+                if item.is_file() and item.suffix.lower() in ['.mp4', '.avi', '.mov', '.mkv'] and item.stat().st_size > 1000 and _size_matches(item):
                     item_stem = item.stem.lower()
                     if item_stem == base_name or item_stem == clean_stem or (dji_prefix and item_stem.startswith(dji_prefix)):
                         dest = UPLOAD_DIR / item.name
@@ -196,7 +206,6 @@ def tracker_check_video(filename: str):
 
     return {"success": True, "exists": False, "filename": clean_filename}
 
-from typing import Optional
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
@@ -409,7 +418,13 @@ def stream_video_cam():
     }
     
     # In cloud environments without physical camera, stream demo hen video
-    if os.environ.get("RENDER") == "true":
+    is_cloud_env = bool(
+        os.environ.get("RENDER") == "true"
+        or os.environ.get("RAILWAY_ENVIRONMENT")
+        or os.environ.get("RAILWAY_SERVICE_NAME")
+        or os.environ.get("RAILWAY_PROJECT_ID")
+    )
+    if is_cloud_env:
         demo_paths = [
             os.path.abspath(os.path.join(os.path.dirname(__file__), "../../demo_hen_video.mp4")),
             os.path.abspath(os.path.join(os.getcwd(), "demo_hen_video.mp4")),
