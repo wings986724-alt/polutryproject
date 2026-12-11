@@ -354,6 +354,10 @@ def _sync_generate_frames(video_source, ref_settings=None):
     def extract_combs(f_img, conf_thresh=0.045, imgsz=None, allow_rescue_fallback=False, sess_override=None):
         if imgsz is None:
             imgsz = ai_imgsz
+        import sys
+        _b_dir = _this_dir if os.path.isdir(os.path.join(_this_dir, "app", "ai")) else os.path.join(_this_dir, "backend")
+        if _b_dir not in sys.path:
+            sys.path.insert(0, _b_dir)
         from app.ai.comb_detector import extract_combs as shared_extract_combs
         return shared_extract_combs(
             f_img,
@@ -440,7 +444,7 @@ def _sync_generate_frames(video_source, ref_settings=None):
             init_dets = extract_combs(sample_frame, conf_thresh=0.045)
             if is_recording_cache and video_cache is not None:
                 video_cache["0"] = [
-                    {'box': list(d['box']), 'center': list(d['center']), 'conf': float(d['conf'])}
+                    {'box': list(d['box']), 'center': list(d['center']), 'conf': float(d['conf']), 'comb_px': int(d.get('comb_px', 0))}
                     for d in init_dets
                 ]
         init_in_zone = [d for d in init_dets if is_in_zone(d["center"][0], d["center"][1])]

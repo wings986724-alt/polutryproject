@@ -164,8 +164,8 @@ async def api_version():
     return {
         "status": "healthy",
         "version": settings.APP_VERSION,
-        "build": "tight_comb_v2_anti_cluster",
-        "deploy_time": "2026-11-26T22:15:00+05:30",
+        "build": "railway_comb_parity_v3",
+        "deploy_time": "2026-12-11T11:08:00+05:30",
     }
 
 

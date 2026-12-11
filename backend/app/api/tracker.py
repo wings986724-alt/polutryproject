@@ -120,8 +120,11 @@ from pathlib import Path
 backend_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
 for p in [base_dir, backend_dir]:
-    if p not in sys.path:
-        sys.path.insert(0, p)
+    while p in sys.path:
+        sys.path.remove(p)
+# Ensure backend/flask_app.py ALWAYS takes precedence over root flask_app.py
+sys.path.insert(0, base_dir)
+sys.path.insert(0, backend_dir)
 
 try:
     import flask_app

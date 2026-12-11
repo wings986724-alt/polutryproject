@@ -2,14 +2,14 @@
  * Dynamic API and Backend URL Resolver for GioTag Dashboard.
  * 
  * Works seamlessly across:
- * 1. Railway Cloud (https://poultry-project-eggcount-production.up.railway.app)
+ * 1. Railway Cloud (https://web-production-2fb11c72.up.railway.app)
  * 2. Localhost (empty string -> Vite dev proxy forwards /api to 127.0.0.1:8000)
  * 3. Custom user-specified backend (LAN IP or domain)
  */
 
 export type BackendChoice = 'railway' | 'localhost' | 'custom'
 
-export const RAILWAY_BACKEND_URL = 'https://poultry-project-eggcount-production.up.railway.app'
+export const RAILWAY_BACKEND_URL = 'https://web-production-2fb11c72.up.railway.app'
 export const LOCALHOST_BACKEND_URL = 'http://localhost:8000'
 
 export function sanitizeBackendUrl(url: string | null | undefined): string {
