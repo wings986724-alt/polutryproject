@@ -8,7 +8,6 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, UploadFile, File, Form, WebSocket, WebSocketDisconnect, Query
 import tempfile
 
-from app.ai.optical_tracker import OpticalHenTracker
 from app.database.session import get_db
 from app.database.models import HenCountSession
 from app.schemas.schemas import HenCountSessionCreate, HenCountSessionResponse
@@ -86,6 +85,7 @@ def live_frame(
 ):
     global global_live_tracker
     if global_live_tracker is None:
+        from app.ai.optical_tracker import OpticalHenTracker
         model_path = get_model_path()
         global_live_tracker = OpticalHenTracker(model_path)
         
@@ -335,8 +335,8 @@ def stream_video_file(filename: str):
     ]
 
     filepath = None
-    # Poll up to 15.0 seconds (in 100ms intervals) if file was just submitted and is writing to disk
-    for _ in range(150):
+    # Poll up to 2.0 seconds (in 100ms intervals) if file was just submitted and is finishing disk sync
+    for _ in range(20):
         for d in search_dirs:
             for fname in [clean_filename, sanitized_filename, base_file]:
                 p = d / fname

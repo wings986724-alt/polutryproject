@@ -4,8 +4,11 @@ Shared between Live Camera Detection (/api/tracker/live_frame) and Video Stream 
 Guarantees 100% identical detection accuracy, snug comb localization, and zero false misses.
 """
 import math
+import threading
 import cv2
 import numpy as np
+
+_ORT_RUN_LOCK = threading.Lock()
 
 def compute_iou(b1, b2):
     ix1, iy1 = max(b1[0], b2[0]), max(b1[1], b2[1])
@@ -91,7 +94,8 @@ def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, tar
             ai_in = rgb_img.astype(np.float32) / 255.0
             ai_tensor = np.transpose(ai_in, (2, 0, 1))[np.newaxis, ...]
             inp_name = model.get_inputs()[0].name
-            preds = model.run(None, {inp_name: ai_tensor})[0][0]  # (5, N)
+            with _ORT_RUN_LOCK:
+                preds = model.run(None, {inp_name: ai_tensor})[0][0]  # (5, N)
             
             scale_ai_x = in_w / float(imgsz)
             scale_ai_y = in_h / float(imgsz)

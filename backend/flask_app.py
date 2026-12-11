@@ -8,6 +8,12 @@ from flask import Flask, request, render_template_string, jsonify, Response, sen
 from werkzeug.utils import secure_filename
 from flask_cors import CORS
 import cv2
+IS_CLOUD_ENV = bool(
+    os.environ.get("RENDER") == "true"
+    or os.environ.get("RAILWAY_ENVIRONMENT")
+    or os.environ.get("RAILWAY_SERVICE_NAME")
+    or os.environ.get("RAILWAY_PROJECT_ID")
+)
 if hasattr(cv2, 'setNumThreads'):
     cv2.setNumThreads(2)
 if os.name == 'nt':
@@ -17,21 +23,7 @@ if os.name == 'nt':
     except Exception:
         pass
 
-IS_CLOUD_ENV = bool(
-    os.environ.get("RENDER") == "true"
-    or os.environ.get("RAILWAY_ENVIRONMENT")
-    or os.environ.get("RAILWAY_SERVICE_NAME")
-    or os.environ.get("RAILWAY_PROJECT_ID")
-)
-import torch
-cpu_cores = os.cpu_count() or 4
-torch.set_num_threads(2 if IS_CLOUD_ENV else min(8, max(2, cpu_cores - 2)))
-try:
-    torch.set_num_interop_threads(1 if IS_CLOUD_ENV else 2)
-except Exception:
-    pass
 import numpy as np
-from ultralytics import YOLO
 
 app = Flask(__name__)
 CORS(app)
@@ -66,31 +58,17 @@ def index_route():
 MODEL_PATH = '/content/gdrive/MyDrive/Poultry_AI_Project/HEN_COMB_1280_TRAINING/hen_comb_1280_100ep/weights/best.pt'
 _this_dir = os.path.dirname(os.path.abspath(__file__))
 if not os.path.exists(MODEL_PATH):
-    is_cuda = torch.cuda.is_available()
-    if is_cuda:
-        possible_paths = [
-            os.path.join(_this_dir, 'backend', 'best_quant.onnx'),
-            os.path.join(_this_dir, 'best_quant.onnx'),
-            'best_quant.onnx',
-            os.path.join(_this_dir, 'backend', 'best.pt'),
-            os.path.join(_this_dir, 'best.pt'),
-            'best.pt',
-            os.path.join(_this_dir, 'backend', 'best.onnx'),
-            os.path.join(_this_dir, 'best.onnx'),
-            'best.onnx',
-        ]
-    else:
-        possible_paths = [
-            os.path.join(_this_dir, 'backend', 'best_quant.onnx'),
-            os.path.join(_this_dir, 'best_quant.onnx'),
-            'best_quant.onnx',
-            os.path.join(_this_dir, 'backend', 'best.onnx'),
-            os.path.join(_this_dir, 'best.onnx'),
-            'best.onnx',
-            os.path.join(_this_dir, 'backend', 'best.pt'),
-            os.path.join(_this_dir, 'best.pt'),
-            'best.pt',
-        ]
+    possible_paths = [
+        os.path.join(_this_dir, 'backend', 'best_quant.onnx'),
+        os.path.join(_this_dir, 'best_quant.onnx'),
+        'best_quant.onnx',
+        os.path.join(_this_dir, 'backend', 'best.onnx'),
+        os.path.join(_this_dir, 'best.onnx'),
+        'best.onnx',
+        os.path.join(_this_dir, 'backend', 'best.pt'),
+        os.path.join(_this_dir, 'best.pt'),
+        'best.pt',
+    ]
     for p in possible_paths:
         if os.path.exists(p):
             MODEL_PATH = p
@@ -142,6 +120,7 @@ def get_tracking_model():
         model = get_shared_model(MODEL_PATH)
     except Exception:
         try:
+            from ultralytics import YOLO
             print(f"[FLASK] Loading model directly from {MODEL_PATH}...")
             model = YOLO(MODEL_PATH, task="detect") if MODEL_PATH.endswith(".onnx") else YOLO(MODEL_PATH)
             dummy = np.zeros((352, 352, 3), dtype=np.uint8)
@@ -702,14 +681,13 @@ def _sync_generate_frames(video_source, ref_settings=None):
             prev_gray = gray
 
             # 2. Integrate fresh YOLO comb detections (non-blocking 1.0x real-time speed with pan-lag compensation)
-            # On cloud/Railway CPUs, pace first-pass uncached video gently if AI is >4 frames behind
-            # so panning combs never travel too far between inferences to confirm (hits >= 2).
+            # Match localhost deterministic cadence on uncached video without starving Railway CPU
             if is_recording_cache and last_ai_sent_fidx >= 1 and (f_idx - last_ai_sent_fidx) >= 4:
                 wait_start = time.time()
-                while True:
+                while active_stream_session_id == my_session_id:
                     with ai_lock:
                         ready_now = (ai_results is not None) or (not ai_busy and ai_frame is None)
-                    if ready_now or (time.time() - wait_start) >= 0.45:
+                    if ready_now or (time.time() - wait_start) >= 0.20:
                         break
                     time.sleep(0.004)
                 start_wall += (time.time() - wait_start)
@@ -938,9 +916,10 @@ def _sync_generate_frames(video_source, ref_settings=None):
                         if tentative_hens[tid]["lost"] >= 4:
                             del tentative_hens[tid]
 
-            # 3. Dispatch crisp frame when AI worker is ready (zero video block on fast CPU)
+            # 3. Dispatch crisp frame when AI worker is ready (4-frame deterministic cadence for video parity & low CPU)
             if is_live or is_recording_cache:
-                if (f_idx - last_ai_sent_fidx) >= 2:
+                dispatch_gap = 2 if is_live else 4
+                if (f_idx - last_ai_sent_fidx) >= dispatch_gap:
                     with ai_lock:
                         if not ai_busy and ai_frame is None:
                             ai_frame = frame.copy()
@@ -1085,7 +1064,11 @@ def _sync_generate_frames(video_source, ref_settings=None):
                    b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
     finally:
         ai_running = False
-        cap.release()
+        try:
+            cap.release()
+        except Exception:
+            pass
+        gc.collect()
         if hasattr(ctypes, 'windll'):
             try:
                 ctypes.windll.winmm.timeEndPeriod(1)
