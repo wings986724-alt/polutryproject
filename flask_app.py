@@ -639,8 +639,8 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                     pt_map.append(("tent", tid))
 
                 pts_in_arr = np.array(pts_in, dtype=np.float32)
-                lk_win = (17, 17) if is_cloud else (21, 21)
-                lk_levels = 2 if is_cloud else 3
+                lk_win = (21, 21)
+                lk_levels = 3
                 pts_out, status, _ = cv2.calcOpticalFlowPyrLK(
                     prev_gray, gray, pts_in_arr, None,
                     winSize=lk_win, maxLevel=lk_levels,
