@@ -59,7 +59,7 @@ services:
       - key: NODE_VERSION
         value: 20
       - key: VITE_API_URL
-        value: https://poultry-project-eggcount-production.up.railway.app
+        value: https://web-production-2fb11c72.up.railway.app
     routes:
       - type: rewrite
         source: /*

@@ -17,9 +17,9 @@ export default defineConfig(({ mode }) => {
           clientsClaim: true,
           skipWaiting: true,
           cleanupOutdatedCaches: true,
-          // Never precache JS/CSS chunks — always fetch fresh from server
+          // Never precache HTML/JS/CSS chunks — always fetch fresh from server
           // This prevents stale bundle problem after Railway redeploys
-          globPatterns: ['**/*.{html,ico,svg,png,woff,woff2}'],
+          globPatterns: ['**/*.{ico,svg,png,woff,woff2}'],
           runtimeCaching: [],
           navigateFallback: null,
         },

@@ -51,7 +51,7 @@ class OpticalHenTracker:
             self.total_inference_count += 1
 
             # High-precision comb extractor: conf_thresh=0.045 paired with strict biological crimson filter
-            candidates = extract_combs(frame, self.model, conf_thresh=0.045, imgsz=480)
+            candidates = extract_combs(frame, self.model, conf_thresh=0.045, imgsz=352)
 
             used_dets = set()
             used_hens = set()

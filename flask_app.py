@@ -513,7 +513,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
     ai_running = True
     last_ai_sent_fidx = -4
     last_ai_done_fidx = 0
-    ai_update_gap = 6
+    ai_update_gap = 7
 
     if is_live:
         def ai_worker_proc():
@@ -716,9 +716,9 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
             prev_gray = gray
 
             # 2. Integrate fresh YOLO comb detections:
-            # - Cached videos: replay deterministic cached detections
-            # - Uncached uploaded videos (first pass): run frame-exact synchronous AI every 5 frames
-            #   so Localhost and Railway detect the EXACT same frames with zero pan-lag drift
+            # - Cached videos: replay deterministic cached detections at 30 FPS
+            # - Uncached uploaded videos (first pass): run frame-exact synchronous AI every 7 frames
+            #   (lag = 0 -> zero cage-wire drift, bit-for-bit identical boxes on Localhost & Railway)
             # - Live camera: non-blocking async AI worker with pan-lag compensation
             fresh = None
             lag_dx, lag_dy = 0.0, 0.0
@@ -727,7 +727,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                 ai_update_gap = max(1, f_idx - last_ai_done_fidx)
                 last_ai_done_fidx = f_idx
             elif is_recording_cache:
-                if f_idx == 1 or (f_idx - last_ai_done_fidx) >= 6:
+                if f_idx == 1 or (f_idx - last_ai_done_fidx) >= 7:
                     t_ai0 = time.time()
                     try:
                         fresh = extract_combs(
