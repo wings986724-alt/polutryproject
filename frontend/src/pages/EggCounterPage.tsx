@@ -4,6 +4,7 @@ import exifr from 'exifr'
 import toast from 'react-hot-toast'
 import { aiApi } from '../services/api'
 import { getApiBaseUrl } from '../utils/apiUrl'
+import { useAuth } from '../hooks/useAuth'
 import {
   EggGeoLocationInfo,
   reverseGeocodePlace,
@@ -101,6 +102,8 @@ const resolveMediaUrl = (url?: string | null): string => {
 
 export default function EggCounterPage() {
   const { t } = useTranslation()
+  const { user } = useAuth()
+  const isAdmin = user?.role === 'SUPER_ADMIN' || user?.role === 'DEPT_ADMIN'
   const [mode, setMode] = useState<AnalysisMode>('dual_ai')
   const [target, setTarget] = useState<DetectionTarget>('trays')
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
@@ -134,6 +137,7 @@ export default function EggCounterPage() {
 
   // Saved Egg Count Session History & Daily Logs
   const [eggSessions, setEggSessions] = useState<any[]>([])
+  const [officerFilter, setOfficerFilter] = useState<string>('ALL')
   const [loadingSessions, setLoadingSessions] = useState(false)
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null)
 
@@ -204,6 +208,22 @@ export default function EggCounterPage() {
       console.error(e)
     }
   }
+
+  const uniqueOfficers = useMemo(() => {
+    const seen = new Map<string, { id: string; label: string }>()
+    eggSessions.forEach((s) => {
+      if (s.user_id) {
+        seen.set(s.user_id, { id: s.user_id, label: s.user_name || s.user_email || s.user_id })
+      }
+    })
+    return Array.from(seen.values())
+  }, [eggSessions])
+
+  const filteredEggSessions = useMemo(() => {
+    if (!isAdmin || officerFilter === 'ALL') return eggSessions
+    if (officerFilter === 'UNASSIGNED') return eggSessions.filter((s) => !s.user_id)
+    return eggSessions.filter((s) => s.user_id === officerFilter)
+  }, [eggSessions, isAdmin, officerFilter])
 
   const { dailySummaries, todayTotalEggs, todayTotalTrays, todayMissingEggs } = useMemo(() => {
     const map = new Map<string, {
@@ -2927,28 +2947,57 @@ export default function EggCounterPage() {
               </p>
             </div>
           </div>
-          {eggSessions.length > 0 && (
-            <button
-              type="button"
-              onClick={clearAllSessions}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-                padding: '6px 12px',
-                borderRadius: 8,
-                background: 'rgba(239,68,68,0.1)',
-                border: '1px solid rgba(239,68,68,0.3)',
-                color: '#dc2626',
-                cursor: 'pointer',
-                fontSize: '0.8rem',
-                fontWeight: 600,
-              }}
-            >
-              <Trash2 size={14} />
-              <span>Clear History</span>
-            </button>
-          )}
+          <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+            {isAdmin && eggSessions.length > 0 && (
+              <select
+                value={officerFilter}
+                onChange={(e) => setOfficerFilter(e.target.value)}
+                style={{
+                  padding: '6px 12px',
+                  borderRadius: 8,
+                  background: '#ffffff',
+                  border: '1px solid #cbd5e1',
+                  color: '#334155',
+                  fontSize: '0.8rem',
+                  fontWeight: 600,
+                  cursor: 'pointer',
+                }}
+                title="Filter by Field Officer"
+              >
+                <option value="ALL">All Officers ({eggSessions.length})</option>
+                {uniqueOfficers.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.label}
+                  </option>
+                ))}
+                {eggSessions.some((s) => !s.user_id) && (
+                  <option value="UNASSIGNED">Unassigned / Legacy</option>
+                )}
+              </select>
+            )}
+            {filteredEggSessions.length > 0 && (
+              <button
+                type="button"
+                onClick={clearAllSessions}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  padding: '6px 12px',
+                  borderRadius: 8,
+                  background: 'rgba(239,68,68,0.1)',
+                  border: '1px solid rgba(239,68,68,0.3)',
+                  color: '#dc2626',
+                  cursor: 'pointer',
+                  fontSize: '0.8rem',
+                  fontWeight: 600,
+                }}
+              >
+                <Trash2 size={14} />
+                <span>Clear History</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {saveSuccessMsg && (
@@ -2967,6 +3016,7 @@ export default function EggCounterPage() {
               <thead>
                 <tr style={{ borderBottom: '2px solid var(--border-subtle)', color: 'var(--text-muted)' }}>
                   <th style={{ padding: '12px 14px' }}>Date & Timestamp</th>
+                  <th style={{ padding: '12px 14px' }}>Field Officer</th>
                   <th style={{ padding: '12px 14px' }}>Saved Image</th>
                   <th style={{ padding: '12px 14px' }}>Location</th>
                   <th style={{ padding: '12px 14px' }}>Source / Mode</th>
@@ -2978,7 +3028,7 @@ export default function EggCounterPage() {
                 </tr>
               </thead>
               <tbody>
-                {eggSessions.map((session, idx) => {
+                {filteredEggSessions.map((session, idx) => {
                   const { dateStr: formattedDate, timeStr: formattedTime } = formatISTDateParts(session.created_at);
                   const savedImgSrc = resolveMediaUrl(session.saved_image_url);
                   const hasMissing = (session.missing_egg_count || 0) > 0;
@@ -2986,7 +3036,7 @@ export default function EggCounterPage() {
                     <tr
                       key={session.id}
                       style={{
-                        borderBottom: idx === eggSessions.length - 1 ? 'none' : '1px solid var(--border-subtle)',
+                        borderBottom: idx === filteredEggSessions.length - 1 ? 'none' : '1px solid var(--border-subtle)',
                         background: idx % 2 === 0 ? 'transparent' : 'rgba(0,0,0,0.015)',
                       }}
                     >
@@ -2998,6 +3048,20 @@ export default function EggCounterPage() {
                         <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)', marginLeft: 20 }}>
                           {formattedDate}
                         </div>
+                      </td>
+                      <td style={{ padding: '12px 14px' }}>
+                        {session.user_name ? (
+                          <div>
+                            <div style={{ fontWeight: 700, fontSize: '0.82rem', color: 'var(--text-primary)' }}>
+                              {session.user_name}
+                            </div>
+                            <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
+                              {session.user_email || session.user_role?.replace('_', ' ') || ''}
+                            </div>
+                          </div>
+                        ) : (
+                          <span style={{ fontSize: '0.74rem', color: 'var(--text-muted)' }}>Legacy / Direct</span>
+                        )}
                       </td>
                       <td style={{ padding: '10px 14px' }}>
                         {savedImgSrc ? (

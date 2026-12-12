@@ -496,6 +496,10 @@ class HenCountSession(Base):
     __tablename__ = "hen_count_sessions"
     id = Column(String(36), primary_key=True, default=gen_uuid)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    user_name = Column(String(150), nullable=True)
+    user_email = Column(String(255), nullable=True)
+    user_role = Column(String(50), nullable=True)
     source_type = Column(String(50), nullable=False) # e.g. "UPLOADED_VIDEO", "LIVE_CAMERA", "DEMO_VIDEO"
     video_filename = Column(String(255), nullable=True)
     video_duration = Column(Float, default=0.0) # duration in seconds
@@ -507,6 +511,10 @@ class EggCountSession(Base):
     __tablename__ = "egg_count_sessions"
     id = Column(String(36), primary_key=True, default=gen_uuid)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    user_id = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    user_name = Column(String(150), nullable=True)
+    user_email = Column(String(255), nullable=True)
+    user_role = Column(String(50), nullable=True)
     source_type = Column(String(50), nullable=False) # "IMAGE_UPLOAD", "DUAL_VIEW", "LIVE_CAMERA", "YOLO_SCAN"
     image_filename = Column(String(255), nullable=True)
     tray_count = Column(Integer, default=0)

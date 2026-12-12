@@ -98,3 +98,24 @@ require_officer_or_above = require_roles(RoleEnum.SUPER_ADMIN, RoleEnum.DEPT_ADM
 require_any_authenticated = require_roles(
     RoleEnum.SUPER_ADMIN, RoleEnum.DEPT_ADMIN, RoleEnum.FIELD_OFFICER, RoleEnum.VIEWER
 )
+
+
+def is_admin_or_above(user: Optional[User]) -> bool:
+    """Return True if the user holds SUPER_ADMIN or DEPT_ADMIN role."""
+    if not user:
+        return False
+    role_val = user.role.value if hasattr(user.role, "value") else str(user.role)
+    return role_val in (RoleEnum.SUPER_ADMIN.value, RoleEnum.DEPT_ADMIN.value)
+
+
+def extract_user_attribution(user: Optional[User]) -> dict:
+    """Extract user attribution metadata for count session rows."""
+    if not user:
+        return {"user_id": None, "user_name": None, "user_email": None, "user_role": None}
+    role_val = user.role.value if hasattr(user.role, "value") else str(user.role)
+    return {
+        "user_id": user.id,
+        "user_name": user.full_name or user.username or user.email,
+        "user_email": user.email,
+        "user_role": role_val,
+    }

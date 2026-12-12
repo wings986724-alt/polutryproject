@@ -67,19 +67,34 @@ def _ensure_optional_columns(target_engine):
     """Idempotently add newly introduced optional columns on existing databases."""
     try:
         inspector = sqlalchemy.inspect(target_engine)
-        if "egg_count_sessions" in inspector.get_table_names():
+        table_names = inspector.get_table_names()
+        user_cols = {
+            "user_id": "VARCHAR(36)",
+            "user_name": "VARCHAR(150)",
+            "user_email": "VARCHAR(255)",
+            "user_role": "VARCHAR(50)",
+        }
+        if "egg_count_sessions" in table_names:
             existing = {c["name"] for c in inspector.get_columns("egg_count_sessions")}
             wanted = {
                 "location_name": "VARCHAR(500)",
                 "latitude": "DOUBLE PRECISION" if target_engine.dialect.name == "postgresql" else "FLOAT",
                 "longitude": "DOUBLE PRECISION" if target_engine.dialect.name == "postgresql" else "FLOAT",
                 "saved_image_url": "VARCHAR(500)",
+                **user_cols,
             }
             with target_engine.begin() as conn:
                 for col_name, col_type in wanted.items():
                     if col_name not in existing:
                         conn.execute(sqlalchemy.text(f"ALTER TABLE egg_count_sessions ADD COLUMN {col_name} {col_type}"))
                         print(f"[MIGRATE] Added column egg_count_sessions.{col_name}")
+        if "hen_count_sessions" in table_names:
+            existing_hen = {c["name"] for c in inspector.get_columns("hen_count_sessions")}
+            with target_engine.begin() as conn:
+                for col_name, col_type in user_cols.items():
+                    if col_name not in existing_hen:
+                        conn.execute(sqlalchemy.text(f"ALTER TABLE hen_count_sessions ADD COLUMN {col_name} {col_type}"))
+                        print(f"[MIGRATE] Added column hen_count_sessions.{col_name}")
     except Exception as mig_err:
         print(f"[WARNING] Optional column migration check note: {mig_err}")
 

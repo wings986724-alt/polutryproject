@@ -81,6 +81,7 @@ export const dashboardApi = {
   dailyHenSummary: () => api.get('/api/dashboard/daily-hen-summary'),
   dailyEggSummary: () => api.get('/api/dashboard/daily-egg-summary'),
   poultryOverview: () => api.get('/api/dashboard/poultry-overview'),
+  fieldOfficerSummary: (limit = 50) => api.get(`/api/dashboard/field-officer-summary?limit=${limit}`),
 }
 
 // ─── Evidence ─────────────────────────────────────────────────────────────────
@@ -135,7 +136,8 @@ export const aiApi = {
       timeout: 60000,  // just uploading the file — should be fast
     }),
   /** Egg Count Session History & Daily Logs */
-  getEggSessions: (limit = 50) => api.get(`/api/ai/egg-sessions?limit=${limit}`),
+  getEggSessions: (limit = 50, userId?: string) =>
+    api.get(`/api/ai/egg-sessions?limit=${limit}${userId ? `&user_id=${encodeURIComponent(userId)}` : ''}`),
   createEggSession: (data: any) => api.post('/api/ai/egg-sessions', data),
   uploadEggStampedImage: (sessionId: string, formData: FormData) =>
     api.post(`/api/ai/egg-sessions/${sessionId}/stamped-image`, formData),

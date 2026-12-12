@@ -157,6 +157,10 @@ export interface DashboardStats {
 export interface EggCountSessionRecord {
   id: string
   created_at: string
+  user_id?: string | null
+  user_name?: string | null
+  user_email?: string | null
+  user_role?: string | null
   source_type: string
   image_filename?: string
   tray_count: number
@@ -165,7 +169,60 @@ export interface EggCountSessionRecord {
   missing_egg_count: number
   detection_mode: string
   confidence: number
+  location_name?: string
+  saved_image_url?: string
   notes?: string
+}
+
+export interface FieldOfficerStats {
+  user_id: string | null
+  full_name: string
+  email: string
+  role: string
+  is_active: boolean
+  today_eggs: number
+  today_trays: number
+  today_missing_eggs: number
+  today_egg_sessions: number
+  today_hens: number
+  today_hen_sessions: number
+  total_eggs: number
+  total_trays: number
+  total_missing_eggs: number
+  total_egg_sessions: number
+  total_hens: number
+  total_hen_sessions: number
+  last_activity_at: string | null
+}
+
+export interface FieldOfficerActivityItem {
+  id: string
+  kind: 'EGG' | 'HEN'
+  created_at: string
+  user_id: string | null
+  user_name: string
+  user_email: string
+  user_role: string
+  egg_count: number
+  tray_count: number
+  expected_egg_count: number
+  missing_egg_count: number
+  hen_count: number
+  visible_count: number
+  video_duration: number
+  source_type: string
+  detection_mode?: string
+  location_name?: string | null
+  saved_image_url?: string | null
+  filename?: string | null
+  notes?: string | null
+}
+
+export interface FieldOfficerSummaryResponse {
+  is_admin_view: boolean
+  today_date: string
+  officers: FieldOfficerStats[]
+  recent_activity: FieldOfficerActivityItem[]
 }
 
 export interface DailyEggSummary {
@@ -185,6 +242,10 @@ export interface DailyEggSummary {
     detection_mode: string
     source_type: string
     confidence: number
+    user_id?: string | null
+    user_name?: string | null
+    user_email?: string | null
+    user_role?: string | null
     notes?: string
   }>
 }

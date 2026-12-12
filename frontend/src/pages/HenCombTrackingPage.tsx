@@ -4,9 +4,21 @@ import { useTranslation } from 'react-i18next'
 import { Camera, Upload, RefreshCw, FileVideo, Maximize2, Minimize2, X, Video, Scan, CheckCircle2, Activity, Settings, Wifi, WifiOff, History, Trash2, Calendar, Clock, Film, Layers, Sparkles } from 'lucide-react'
 import { getTrackerBaseUrl, getApiBaseUrl, getBackendDisplayName, getSelectedBackendChoice, saveBackendSelection, BackendChoice, RAILWAY_BACKEND_URL, LOCALHOST_BACKEND_URL } from '../utils/apiUrl'
 import { formatISTDateParts } from '../utils/eggGeoStamp'
+import { useAuth } from '../hooks/useAuth'
+
+function getTrackerAuthHeaders(): Record<string, string> {
+  try {
+    const token = localStorage.getItem('access_token')
+    return token ? { Authorization: `Bearer ${token}` } : {}
+  } catch {
+    return {}
+  }
+}
 
 export default function HenCombTrackingPage() {
   const { t } = useTranslation()
+  const { user } = useAuth()
+  const isAdmin = user?.role === 'SUPER_ADMIN' || user?.role === 'DEPT_ADMIN'
   const [streamUrl, setStreamUrl] = useState<string | null>(null)
   const [streamMode, setStreamMode] = useState<'video' | 'camera' | 'local_video' | null>(null)
   const [localVideoUrl, setLocalVideoUrl] = useState<string | null>(null)
@@ -32,10 +44,13 @@ export default function HenCombTrackingPage() {
   // Saved Session History
   const [savedSessions, setSavedSessions] = useState<any[]>([])
   const [loadingSessions, setLoadingSessions] = useState(false)
+  const [officerFilter, setOfficerFilter] = useState<string>('ALL')
   const [sessionNotes, setSessionNotes] = useState('')
   const [currentSessionSource, setCurrentSessionSource] = useState<'UPLOADED_VIDEO' | 'LIVE_CAMERA' | 'DEMO_VIDEO'>('UPLOADED_VIDEO')
   const [currentVideoFilename, setCurrentVideoFilename] = useState<string | null>(null)
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null)
+  const currentVideoFilenameRef = useRef<string | null>(null)
+  const autoSavedRunKeyRef = useRef<string | null>(null)
 
   // Dynamic Backend State (works on Localhost & Railway)
   const [selectedBackendChoice, setSelectedBackendChoice] = useState<BackendChoice>(() => getSelectedBackendChoice())
@@ -133,7 +148,10 @@ export default function HenCombTrackingPage() {
   const fetchSavedSessions = useCallback(async () => {
     try {
       setLoadingSessions(true)
-      const resp = await fetch(`${getTrackerBaseUrl()}/sessions`, { cache: 'no-store' })
+      const resp = await fetch(`${getTrackerBaseUrl()}/sessions?limit=100`, {
+        cache: 'no-store',
+        headers: { ...getTrackerAuthHeaders() },
+      })
       if (resp.ok) {
         const data = await resp.json()
         setSavedSessions(Array.isArray(data) ? data : [])
@@ -148,6 +166,22 @@ export default function HenCombTrackingPage() {
   useEffect(() => {
     fetchSavedSessions()
   }, [fetchSavedSessions])
+
+  const uniqueOfficers = React.useMemo(() => {
+    const seen = new Map<string, { id: string; label: string }>()
+    savedSessions.forEach((s) => {
+      if (s.user_id) {
+        seen.set(s.user_id, { id: s.user_id, label: s.user_name || s.user_email || s.user_id })
+      }
+    })
+    return Array.from(seen.values())
+  }, [savedSessions])
+
+  const filteredSessions = React.useMemo(() => {
+    if (!isAdmin || officerFilter === 'ALL') return savedSessions
+    if (officerFilter === 'UNASSIGNED') return savedSessions.filter((s) => !s.user_id)
+    return savedSessions.filter((s) => s.user_id === officerFilter)
+  }, [savedSessions, isAdmin, officerFilter])
 
   // Group sessions by Day (Date) to compute Total Hens per Day with dates
   const { dailySummaries, todayTotalHens, allTimeHens } = React.useMemo(() => {
@@ -214,6 +248,46 @@ export default function HenCombTrackingPage() {
     setCurrentVideoFilename('DJI_20260911155924_0026_S.MP4')
   }, [])
 
+  const persistHenSession = useCallback(async (opts: {
+    source_type: 'UPLOADED_VIDEO' | 'LIVE_CAMERA' | 'DEMO_VIDEO'
+    video_filename: string
+    video_duration: number
+    total_count: number
+    visible_count: number
+    notes?: string
+    runKey?: string
+    isAuto?: boolean
+  }) => {
+    try {
+      const resp = await fetch(`${getTrackerBaseUrl()}/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...getTrackerAuthHeaders() },
+        body: JSON.stringify({
+          source_type: opts.source_type,
+          video_filename: opts.video_filename,
+          video_duration: Math.max(0, Number(opts.video_duration.toFixed(1))),
+          total_count: opts.total_count,
+          visible_count: opts.visible_count,
+          notes: opts.notes || undefined,
+        }),
+      })
+      if (resp.ok) {
+        if (opts.runKey) autoSavedRunKeyRef.current = opts.runKey
+        setSaveSuccessMsg(
+          opts.isAuto
+            ? `✅ Count (${opts.total_count} hens) auto-saved & synced to Admin / Super Admin!`
+            : '✅ Count session saved & synced to Admin / Super Admin!'
+        )
+        fetchSavedSessions()
+        setTimeout(() => setSaveSuccessMsg(null), 5000)
+        return true
+      }
+    } catch (e) {
+      console.warn('Failed to save session:', e)
+    }
+    return false
+  }, [fetchSavedSessions])
+
   const saveCurrentSession = async () => {
     try {
       const vid = videoRef.current
@@ -221,26 +295,26 @@ export default function HenCombTrackingPage() {
         ? vid.duration
         : (isRecording ? recordingDuration : ((Date.now() - startTimeRef.current) / 1000 || 0))
 
-      const payload = {
-        source_type: currentSessionSource,
-        video_filename: currentVideoFilename || (currentSessionSource === 'LIVE_CAMERA' ? 'live_camera_feed' : (currentSessionSource === 'DEMO_VIDEO' ? 'DJI_20260911155924_0026_S.MP4' : 'uploaded_video.mp4')),
-        video_duration: Math.max(0, Number(duration.toFixed(1))),
-        total_count: totalCount,
-        visible_count: visibleCount,
-        notes: sessionNotes.trim() || undefined
+      const activeRunKey = streamUrl || (streamMode === 'camera' ? `cam_${startTimeRef.current}` : null)
+      if (activeRunKey && autoSavedRunKeyRef.current === activeRunKey && !sessionNotes.trim()) {
+        setSaveSuccessMsg('✅ Already auto-saved & synced to Admin / Super Admin!')
+        setTimeout(() => setSaveSuccessMsg(null), 4000)
+        return
       }
 
-      const resp = await fetch(`${getTrackerBaseUrl()}/sessions`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
+      const ok = await persistHenSession({
+        source_type: currentSessionSource,
+        video_filename: currentVideoFilename || (currentSessionSource === 'LIVE_CAMERA' ? 'live_camera_feed' : (currentSessionSource === 'DEMO_VIDEO' ? 'DJI_20260911155924_0026_S.MP4' : 'uploaded_video.mp4')),
+        video_duration: duration,
+        total_count: totalCount,
+        visible_count: visibleCount,
+        notes: sessionNotes.trim() || undefined,
+        runKey: activeRunKey || undefined,
+        isAuto: false,
       })
 
-      if (resp.ok) {
-        setSaveSuccessMsg('✅ Count session saved successfully with Date & Duration!')
+      if (ok) {
         setSessionNotes('')
-        fetchSavedSessions()
-        setTimeout(() => setSaveSuccessMsg(null), 4000)
       } else {
         setErrorMsg('Failed to save session to database.')
       }
@@ -252,7 +326,8 @@ export default function HenCombTrackingPage() {
   const deleteSessionRecord = async (id: string) => {
     try {
       const resp = await fetch(`${getTrackerBaseUrl()}/sessions/${id}`, {
-        method: 'DELETE'
+        method: 'DELETE',
+        headers: { ...getTrackerAuthHeaders() },
       })
       if (resp.ok) {
         setSavedSessions(prev => prev.filter(s => s.id !== id))
@@ -266,7 +341,8 @@ export default function HenCombTrackingPage() {
     if (!window.confirm('Are you sure you want to delete all saved hen count session records? This will clear all historical records.')) return
     try {
       const resp = await fetch(`${getTrackerBaseUrl()}/sessions`, {
-        method: 'DELETE'
+        method: 'DELETE',
+        headers: { ...getTrackerAuthHeaders() },
       })
       if (resp.ok) {
         setSavedSessions([])
@@ -298,12 +374,24 @@ export default function HenCombTrackingPage() {
           // Detect video completion via backend flag only after active streaming was observed
           if (data.is_streaming === false && seenActive && currentSessionSource === 'UPLOADED_VIDEO' && !videoComplete) {
             setVideoComplete(true)
+            if ((Number(data.count) || 0) > 0 && autoSavedRunKeyRef.current !== streamUrl) {
+              const elapsed = startTimeRef.current ? (Date.now() - startTimeRef.current) / 1000 : 0
+              persistHenSession({
+                source_type: 'UPLOADED_VIDEO',
+                video_filename: currentVideoFilenameRef.current || 'uploaded_video.mp4',
+                video_duration: elapsed > 0 && elapsed < 3600 ? elapsed : 0,
+                total_count: Number(data.count) || 0,
+                visible_count: Number(data.live_count ?? 0) || 0,
+                runKey: streamUrl,
+                isAuto: true,
+              })
+            }
           }
         }
       } catch (e) { }
     }, 350)
     return () => clearInterval(interval)
-  }, [streamUrl, streamMode, backendUrl, currentSessionSource, videoComplete])
+  }, [streamUrl, streamMode, backendUrl, currentSessionSource, videoComplete, persistHenSession])
 
   // Guaranteed camera and local video stream attacher: Ensures video plays and loop starts
   useEffect(() => {
@@ -483,6 +571,8 @@ export default function HenCombTrackingPage() {
       if (checkData?.exists && checkData?.filename) {
         setCurrentSessionSource('UPLOADED_VIDEO')
         setCurrentVideoFilename(checkData.filename)
+        currentVideoFilenameRef.current = checkData.filename
+        startTimeRef.current = Date.now()
         setIsStreamLoading(false)
         setActiveLoadingCard(null)
         setUploadProgress(null)
@@ -541,6 +631,8 @@ export default function HenCombTrackingPage() {
       const targetFilename = uploadData?.filename || cleanName
       setCurrentSessionSource('UPLOADED_VIDEO')
       setCurrentVideoFilename(targetFilename)
+      currentVideoFilenameRef.current = targetFilename
+      startTimeRef.current = Date.now()
 
       // Start stream immediately for the newly uploaded file
       setIsStreamLoading(false)
@@ -821,6 +913,21 @@ export default function HenCombTrackingPage() {
   }
 
   const stopStream = async () => {
+    if (streamMode === 'camera' && !isRecording && totalCount > 0) {
+      const camRunKey = `cam_${startTimeRef.current}`
+      if (autoSavedRunKeyRef.current !== camRunKey) {
+        const dur = startTimeRef.current ? (Date.now() - startTimeRef.current) / 1000 : 0
+        await persistHenSession({
+          source_type: 'LIVE_CAMERA',
+          video_filename: 'live_camera_feed',
+          video_duration: dur > 0 && dur < 3600 ? dur : 0,
+          total_count: totalCount,
+          visible_count: visibleCount,
+          runKey: camRunKey,
+          isAuto: true,
+        })
+      }
+    }
     stopLiveCamera()
     if (localVideoUrl) {
       URL.revokeObjectURL(localVideoUrl)
@@ -2957,8 +3064,35 @@ export default function HenCombTrackingPage() {
               </div>
             </div>
 
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              {savedSessions.length > 0 && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+              {isAdmin && (
+                <select
+                  value={officerFilter}
+                  onChange={(e) => setOfficerFilter(e.target.value)}
+                  style={{
+                    padding: '6px 12px',
+                    borderRadius: 10,
+                    background: '#ffffff',
+                    border: '1px solid #cbd5e1',
+                    color: '#334155',
+                    fontSize: '0.82rem',
+                    fontWeight: 600,
+                    cursor: 'pointer',
+                  }}
+                  title="Filter by Field Officer"
+                >
+                  <option value="ALL">All Officers ({savedSessions.length})</option>
+                  {uniqueOfficers.map((o) => (
+                    <option key={o.id} value={o.id}>
+                      {o.label}
+                    </option>
+                  ))}
+                  {savedSessions.some((s) => !s.user_id) && (
+                    <option value="UNASSIGNED">Unassigned / Legacy</option>
+                  )}
+                </select>
+              )}
+              {filteredSessions.length > 0 && (
                 <>
                   <span
                     style={{
@@ -2971,7 +3105,7 @@ export default function HenCombTrackingPage() {
                       border: '1px solid #e2e8f0'
                     }}
                   >
-                    {savedSessions.length} {savedSessions.length === 1 ? 'Session' : 'Sessions'} Recorded
+                    {filteredSessions.length} {filteredSessions.length === 1 ? 'Session' : 'Sessions'} Recorded
                   </span>
                   <button
                     type="button"
@@ -3108,6 +3242,9 @@ export default function HenCombTrackingPage() {
                         Date & Time
                       </th>
                       <th style={{ padding: '14px 20px', fontWeight: 800, color: '#1e293b', fontSize: '0.8rem', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+                        Field Officer
+                      </th>
+                      <th style={{ padding: '14px 20px', fontWeight: 800, color: '#1e293b', fontSize: '0.8rem', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
                         Video Source
                       </th>
                       <th style={{ padding: '14px 20px', fontWeight: 800, color: '#1e293b', fontSize: '0.8rem', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
@@ -3128,12 +3265,12 @@ export default function HenCombTrackingPage() {
                     </tr>
                   </thead>
                   <tbody>
-                    {savedSessions.map((session, idx) => (
+                    {filteredSessions.map((session, idx) => (
                       <tr
                         key={session.id}
                         className="history-row"
                         style={{
-                          borderBottom: idx === savedSessions.length - 1 ? 'none' : '1px solid #f1f5f9',
+                          borderBottom: idx === filteredSessions.length - 1 ? 'none' : '1px solid #f1f5f9',
                           background: '#ffffff',
                           transition: 'background 0.15s'
                         }}
@@ -3146,6 +3283,21 @@ export default function HenCombTrackingPage() {
                           <div style={{ fontSize: '0.78rem', color: '#64748b', marginLeft: 23, marginTop: 2 }}>
                             {formatISTDateParts(session.created_at).timeStr}
                           </div>
+                        </td>
+
+                        <td style={{ padding: '16px 20px' }}>
+                          {session.user_name ? (
+                            <div>
+                              <div style={{ fontWeight: 700, color: '#0f172a', fontSize: '0.84rem' }}>
+                                {session.user_name}
+                              </div>
+                              <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: 2 }}>
+                                {session.user_email || session.user_role?.replace('_', ' ') || ''}
+                              </div>
+                            </div>
+                          ) : (
+                            <span style={{ fontSize: '0.76rem', color: '#94a3b8' }}>Legacy / Direct</span>
+                          )}
                         </td>
 
                         <td style={{ padding: '16px 20px' }}>
@@ -3257,7 +3409,7 @@ export default function HenCombTrackingPage() {
 
               {/* Mobile Card List View */}
               <div className="mobile-card-list" style={{ padding: '12px 14px', background: '#f8fafc' }}>
-                {savedSessions.map((session) => (
+                {filteredSessions.map((session) => (
                   <div
                     key={session.id}
                     className="card"
@@ -3298,6 +3450,11 @@ export default function HenCombTrackingPage() {
                     {session.video_filename && (
                       <div style={{ fontSize: '0.75rem', color: '#334155', fontFamily: 'monospace', fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                         {session.video_filename}
+                      </div>
+                    )}
+                    {session.user_name && (
+                      <div style={{ fontSize: '0.76rem', color: '#0f172a', fontWeight: 600, background: '#f1f5f9', padding: '4px 9px', borderRadius: 8 }}>
+                        👤 {session.user_name} {session.user_email ? `(${session.user_email})` : ''}
                       </div>
                     )}
 

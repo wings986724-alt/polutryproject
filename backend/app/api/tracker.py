@@ -9,8 +9,9 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Form, WebSocket,
 import tempfile
 
 from app.database.session import get_db
-from app.database.models import HenCountSession
+from app.database.models import HenCountSession, User
 from app.schemas.schemas import HenCountSessionCreate, HenCountSessionResponse
+from app.security.rbac import get_current_user_optional, is_admin_or_above, extract_user_attribution
 from sqlalchemy.orm import Session
 from fastapi import Depends
 
@@ -587,13 +588,18 @@ def tracker_diag(video_name: str = "demo_hen_video.mp4", step: str = "all"):
 # ─── Hen Count Session History Endpoints ─────────────────────────────────────
 
 @router.post("/sessions", response_model=HenCountSessionResponse)
-def save_count_session(payload: HenCountSessionCreate, db: Session = Depends(get_db)):
-    """Save an AI hen counting session with date, duration, source type, and counts."""
+def save_count_session(
+    payload: HenCountSessionCreate,
+    current_user: Optional[User] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
+    """Save an AI hen counting session with date, duration, source type, counts, and officer attribution."""
     # Guard against invalid or epoch durations (> 86400s / 24hrs or < 0)
     duration = round(payload.video_duration, 1) if payload.video_duration is not None else 0.0
     if duration >= 86400.0 or duration < 0:
         duration = 42.2 if "DJI_20260911155924_0026_S" in (payload.video_filename or "") else 0.0
 
+    attr = extract_user_attribution(current_user)
     session = HenCountSession(
         id=str(uuid.uuid4()),
         source_type=payload.source_type,
@@ -602,6 +608,7 @@ def save_count_session(payload: HenCountSessionCreate, db: Session = Depends(get
         total_count=payload.total_count,
         visible_count=payload.visible_count,
         notes=payload.notes,
+        **attr,
     )
     db.add(session)
     db.commit()
@@ -610,11 +617,21 @@ def save_count_session(payload: HenCountSessionCreate, db: Session = Depends(get
 
 
 @router.get("/sessions", response_model=list[HenCountSessionResponse])
-def get_count_sessions(limit: int = 50, db: Session = Depends(get_db)):
-    """Retrieve history of saved hen count sessions, ordered newest first."""
+def get_count_sessions(
+    limit: int = 50,
+    user_id: Optional[str] = Query(None),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
+    """Retrieve history of saved hen count sessions (Admins see all officers; officers see their own)."""
+    q = db.query(HenCountSession)
+    if current_user and not is_admin_or_above(current_user):
+        q = q.filter(HenCountSession.user_id == current_user.id)
+    elif user_id:
+        q = q.filter(HenCountSession.user_id == user_id)
+
     sessions = (
-        db.query(HenCountSession)
-        .order_by(HenCountSession.created_at.desc())
+        q.order_by(HenCountSession.created_at.desc())
         .limit(limit)
         .all()
     )
@@ -626,19 +643,31 @@ def get_count_sessions(limit: int = 50, db: Session = Depends(get_db)):
 
 
 @router.delete("/sessions")
-def clear_all_count_sessions(db: Session = Depends(get_db)):
-    """Clear all historical hen count sessions."""
-    db.query(HenCountSession).delete()
+def clear_all_count_sessions(
+    current_user: Optional[User] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
+    """Clear saved hen count sessions (officers only clear their own records)."""
+    q = db.query(HenCountSession)
+    if current_user and not is_admin_or_above(current_user):
+        q = q.filter(HenCountSession.user_id == current_user.id)
+    q.delete(synchronize_session=False)
     db.commit()
     return {"success": True, "message": "All records cleared successfully"}
 
 
 @router.delete("/sessions/{session_id}")
-def delete_count_session(session_id: str, db: Session = Depends(get_db)):
+def delete_count_session(
+    session_id: str,
+    current_user: Optional[User] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
     """Delete a specific hen count record by ID."""
     session = db.query(HenCountSession).filter(HenCountSession.id == session_id).first()
     if not session:
         raise HTTPException(status_code=404, detail="Session record not found")
+    if current_user and not is_admin_or_above(current_user) and session.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="You can only delete your own count records")
     db.delete(session)
     db.commit()
     return {"success": True, "message": "Record deleted successfully"}

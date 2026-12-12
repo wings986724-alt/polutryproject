@@ -422,6 +422,10 @@ class HenCountSessionCreate(BaseModel):
 class HenCountSessionResponse(BaseModel):
     id: str
     created_at: datetime
+    user_id: Optional[str] = None
+    user_name: Optional[str] = None
+    user_email: Optional[str] = None
+    user_role: Optional[str] = None
     source_type: str
     video_filename: Optional[str] = None
     video_duration: float = 0.0
@@ -459,6 +463,10 @@ class EggCountSessionCreate(BaseModel):
 class EggCountSessionResponse(BaseModel):
     id: str
     created_at: datetime
+    user_id: Optional[str] = None
+    user_name: Optional[str] = None
+    user_email: Optional[str] = None
+    user_role: Optional[str] = None
     source_type: str
     image_filename: Optional[str] = None
     tray_count: int = 0

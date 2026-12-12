@@ -11,13 +11,13 @@ def _to_utc_iso(dt: datetime) -> str:
 from typing import Optional
 import os
 # pyrefly: ignore [missing-import]
-from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File, Form
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, UploadFile, File, Form
 from sqlalchemy.orm import Session
 
 from app.database.session import get_db
 from app.database.models import User, Evidence, AIVerification, AuditActionEnum, AIStatusEnum, EvidenceStatusEnum
 from app.schemas.schemas import AIVerifyResult
-from app.security.rbac import get_current_user, get_current_user_optional
+from app.security.rbac import get_current_user, get_current_user_optional, is_admin_or_above, extract_user_attribution
 from app.services.audit import log_action
 from app.services.storage import storage
 
@@ -276,6 +276,7 @@ async def count_trays(
                 location_name=location_name,
                 latitude=latitude,
                 longitude=longitude,
+                user=current_user,
             )
             if sess:
                 result["session_id"] = sess.id
@@ -497,6 +498,7 @@ async def analyze_egg_image(
                 location_name=location_name,
                 latitude=latitude,
                 longitude=longitude,
+                user=current_user,
             )
             if sess:
                 analysis["session_id"] = sess.id
@@ -608,6 +610,7 @@ async def analyze_dual_egg_images(
             location_name=location_name,
             latitude=latitude,
             longitude=longitude,
+            user=current_user,
         )
         if sess:
             analysis["session_id"] = sess.id
@@ -633,6 +636,7 @@ async def analyze_dual_egg_images(
                 location_name=location_name,
                 latitude=latitude,
                 longitude=longitude,
+                user=current_user,
             )
             if sess:
                 analysis["session_id"] = sess.id
@@ -946,13 +950,15 @@ def record_egg_count_session(
     latitude: float = None,
     longitude: float = None,
     saved_image_url: str = None,
-    notes: str = None
+    notes: str = None,
+    user: Optional[User] = None,
 ) -> Optional[EggCountSession]:
-    """Helper to persist an egg detection session."""
+    """Helper to persist an egg detection session with optional officer attribution."""
     try:
         from app.database.session import SessionLocal
         db = SessionLocal()
         try:
+            attr = extract_user_attribution(user)
             sess = EggCountSession(
                 id=str(uuid.uuid4()),
                 created_at=datetime.utcnow(),
@@ -968,7 +974,8 @@ def record_egg_count_session(
                 latitude=latitude,
                 longitude=longitude,
                 saved_image_url=saved_image_url,
-                notes=notes
+                notes=notes,
+                **attr,
             )
             db.add(sess)
             db.commit()
@@ -982,8 +989,13 @@ def record_egg_count_session(
 
 
 @router.post("/egg-sessions", response_model=EggCountSessionResponse)
-def create_egg_count_session(payload: EggCountSessionCreate, db: Session = Depends(get_db)):
-    """Save an egg detection session with date, timestamp, trays, eggs, and deductions."""
+def create_egg_count_session(
+    payload: EggCountSessionCreate,
+    current_user: Optional[User] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
+    """Save an egg detection session with date, timestamp, trays, eggs, deductions, and officer attribution."""
+    attr = extract_user_attribution(current_user)
     sess = EggCountSession(
         id=str(uuid.uuid4()),
         created_at=datetime.utcnow(),
@@ -999,7 +1011,8 @@ def create_egg_count_session(payload: EggCountSessionCreate, db: Session = Depen
         latitude=payload.latitude,
         longitude=payload.longitude,
         saved_image_url=payload.saved_image_url,
-        notes=payload.notes
+        notes=payload.notes,
+        **attr,
     )
     db.add(sess)
     db.commit()
@@ -1056,34 +1069,65 @@ async def upload_stamped_egg_session_image(
 
 
 @router.get("/egg-sessions", response_model=list[EggCountSessionResponse])
-def get_egg_count_sessions(limit: int = 50, db: Session = Depends(get_db)):
-    """Retrieve recent egg count sessions, ordered newest first."""
-    return db.query(EggCountSession).order_by(EggCountSession.created_at.desc()).limit(limit).all()
+def get_egg_count_sessions(
+    limit: int = 50,
+    user_id: Optional[str] = Query(None),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
+    """Retrieve recent egg count sessions (Admins see all officers; officers see their own)."""
+    q = db.query(EggCountSession)
+    if current_user and not is_admin_or_above(current_user):
+        q = q.filter(EggCountSession.user_id == current_user.id)
+    elif user_id:
+        q = q.filter(EggCountSession.user_id == user_id)
+    return q.order_by(EggCountSession.created_at.desc()).limit(limit).all()
 
 
 @router.delete("/egg-sessions/{session_id}")
-def delete_egg_count_session(session_id: str, db: Session = Depends(get_db)):
+def delete_egg_count_session(
+    session_id: str,
+    current_user: Optional[User] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
     """Delete a specific egg count session by ID."""
     sess = db.query(EggCountSession).filter(EggCountSession.id == session_id).first()
     if not sess:
         raise HTTPException(status_code=404, detail="Session record not found")
+    if current_user and not is_admin_or_above(current_user) and sess.user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="You can only delete your own count records")
     db.delete(sess)
     db.commit()
     return {"success": True, "message": "Egg count record deleted successfully"}
 
 
 @router.delete("/egg-sessions")
-def clear_all_egg_count_sessions(db: Session = Depends(get_db)):
-    """Clear all historical egg count sessions."""
-    db.query(EggCountSession).delete()
+def clear_all_egg_count_sessions(
+    current_user: Optional[User] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
+    """Clear saved egg count sessions (officers only clear their own records)."""
+    q = db.query(EggCountSession)
+    if current_user and not is_admin_or_above(current_user):
+        q = q.filter(EggCountSession.user_id == current_user.id)
+    q.delete(synchronize_session=False)
     db.commit()
     return {"success": True, "message": "All egg count records cleared"}
 
 
 @router.get("/egg-sessions/daily-summary")
-def get_egg_sessions_daily_summary(db: Session = Depends(get_db)):
+def get_egg_sessions_daily_summary(
+    user_id: Optional[str] = Query(None),
+    current_user: Optional[User] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
     """Return daily total egg and tray counts grouped by date."""
-    sessions = db.query(EggCountSession).order_by(EggCountSession.created_at.desc()).all()
+    q = db.query(EggCountSession)
+    if current_user and not is_admin_or_above(current_user):
+        q = q.filter(EggCountSession.user_id == current_user.id)
+    elif user_id:
+        q = q.filter(EggCountSession.user_id == user_id)
+    sessions = q.order_by(EggCountSession.created_at.desc()).all()
     day_map = {}
     for s in sessions:
         date_str = s.created_at.strftime("%Y-%m-%d")
@@ -1114,6 +1158,12 @@ def get_egg_sessions_daily_summary(db: Session = Depends(get_db)):
             "detection_mode": s.detection_mode,
             "source_type": s.source_type,
             "confidence": s.confidence,
+            "user_id": s.user_id,
+            "user_name": s.user_name,
+            "user_email": s.user_email,
+            "user_role": s.user_role,
+            "location_name": s.location_name,
+            "saved_image_url": s.saved_image_url,
             "notes": s.notes
         })
     return list(day_map.values())
