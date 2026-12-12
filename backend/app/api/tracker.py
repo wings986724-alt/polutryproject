@@ -19,6 +19,8 @@ router = APIRouter(prefix="/api/tracker", tags=["Hen Tracking"])
 
 TRACKING_JOBS = {}
 global_live_tracker = None
+LIVE_TRACKERS = {}
+LIVE_TRACKERS_LOCK = threading.Lock()
 
 
 import numpy as np
@@ -78,33 +80,57 @@ def get_model_path():
             return p
     return "yolov8n.pt"
 
+def _get_live_tracker(sid: Optional[str] = None):
+    global global_live_tracker
+    key = (sid or "").strip() or "__default__"
+    with LIVE_TRACKERS_LOCK:
+        if key in LIVE_TRACKERS:
+            return LIVE_TRACKERS[key]
+        from app.ai.optical_tracker import OpticalHenTracker
+        model_path = get_model_path()
+        tracker = OpticalHenTracker(model_path)
+        if len(LIVE_TRACKERS) >= 12:
+            oldest_key = next(iter(LIVE_TRACKERS))
+            if oldest_key != key:
+                LIVE_TRACKERS.pop(oldest_key, None)
+        LIVE_TRACKERS[key] = tracker
+        if key == "__default__":
+            global_live_tracker = tracker
+        return tracker
+
+
 @router.post("/live_frame")
 def live_frame(
     frame: UploadFile = File(...),
     frame_number: int = Form(0),
-    video_time: float = Form(0.0)
+    video_time: float = Form(0.0),
+    sid: Optional[str] = Form(None),
 ):
-    global global_live_tracker
-    if global_live_tracker is None:
-        from app.ai.optical_tracker import OpticalHenTracker
-        model_path = get_model_path()
-        global_live_tracker = OpticalHenTracker(model_path)
-        
+    tracker = _get_live_tracker(sid)
+
     raw = frame.file.read()
     np_arr = np.frombuffer(raw, np.uint8)
     img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-    
+
     if img is None:
         return {"success": False, "error": "Cannot decode frame"}
-        
-    result = global_live_tracker.process_live_frame(img, frame_number, video_time)
+
+    result = tracker.process_live_frame(img, frame_number, video_time)
     return result
 
 @router.post("/reset")
 def reset_tracking(sid: Optional[str] = Query(None)):
     global global_live_tracker
-    if global_live_tracker is not None:
-        global_live_tracker.reset_state()
+    if sid:
+        with LIVE_TRACKERS_LOCK:
+            if sid in LIVE_TRACKERS:
+                LIVE_TRACKERS[sid].reset_state()
+    else:
+        if global_live_tracker is not None:
+            global_live_tracker.reset_state()
+        with LIVE_TRACKERS_LOCK:
+            for tr in LIVE_TRACKERS.values():
+                tr.reset_state()
     if flask_app:
         if sid:
             reg = getattr(flask_app, 'stream_registry', None)

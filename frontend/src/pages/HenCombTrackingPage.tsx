@@ -92,6 +92,8 @@ export default function HenCombTrackingPage() {
   const latestResultsRef = useRef<any[]>([])
   const latestResultTimeRef = useRef(0)
   const animBoxesRef = useRef<Map<number, [number, number, number, number]>>(new Map())
+  const totalCountRef = useRef<number>(0)
+  const visibleCountRef = useRef<number>(0)
 
   const SEND_FPS = 10
 
@@ -445,7 +447,7 @@ export default function HenCombTrackingPage() {
     return () => {
       if (checkInterval) clearInterval(checkInterval)
     }
-  }, [streamMode, localVideoUrl])
+  }, [streamMode, localVideoUrl, isFullScreenVideo])
 
   // ─── Video Upload & Instant Local Playback Handlers ───
   const startInstantLocalPlayback = (file: File) => {
@@ -773,12 +775,15 @@ export default function HenCombTrackingPage() {
     setFacingMode(targetFacing)
     setTotalCount(0)
     setVisibleCount(0)
+    totalCountRef.current = 0
+    visibleCountRef.current = 0
+    autoSavedRunKeyRef.current = null
     setLiveAnnotatedFrame(null)
     startTimeRef.current = Date.now()
 
     try {
       try {
-        await fetch(`${getTrackerBaseUrl()}/reset`, { method: 'POST' })
+        await fetch(`${getTrackerBaseUrl()}/reset?sid=${encodeURIComponent(clientSidRef.current)}`, { method: 'POST' })
       } catch (e) { }
 
       const stream = await getBackCameraStream(targetFacing)
@@ -997,17 +1002,18 @@ export default function HenCombTrackingPage() {
       const ctx = capture.getContext('2d')
       ctx?.drawImage(video, 0, 0, cw, ch)
 
-      const blob = await new Promise<Blob | null>(resolve => capture.toBlob(resolve, 'image/jpeg', 0.65))
+      const blob = await new Promise<Blob | null>(resolve => capture.toBlob(resolve, 'image/jpeg', 0.80))
       if (!blob) {
         sendingRef.current = false
         return
       }
 
-      const curTime = (video && !isNaN(video.currentTime)) ? video.currentTime : ((Date.now() - startTimeRef.current) / 1000)
+      const curTime = (video && !isNaN(video.currentTime) && video.currentTime > 0) ? video.currentTime : ((Date.now() - startTimeRef.current) / 1000)
       const form = new FormData()
       form.append('frame', blob, 'frame.jpg')
       form.append('frame_number', String(frameNum))
       form.append('video_time', String(curTime))
+      form.append('sid', clientSidRef.current)
 
       const activeBackendUrl = getTrackerBaseUrl()
       const response = await fetch(`${activeBackendUrl}/live_frame`, {
@@ -1016,9 +1022,6 @@ export default function HenCombTrackingPage() {
       })
       const data = await response.json()
       if (data && data.success) {
-        if (data.annotated_frame) {
-          setLiveAnnotatedFrame(data.annotated_frame)
-        }
         updateResults(data)
       }
     } catch (e) {
@@ -1084,8 +1087,11 @@ export default function HenCombTrackingPage() {
     latestResultTimeRef.current = performance.now()
 
     if (data.total_hens !== undefined) {
-      setTotalCount(Number(data.total_hens || 0))
+      const tVal = Number(data.total_hens || 0)
+      totalCountRef.current = tVal
+      setTotalCount(tVal)
     }
+    visibleCountRef.current = detections.length
     setVisibleCount(detections.length)
 
     // Clean up animBoxesRef for any hen that is no longer in detections
@@ -1133,11 +1139,11 @@ export default function HenCombTrackingPage() {
     const offsetX = (cw - renderedW) / 2
     const offsetY = (ch - renderedH) / 2
 
-    // 0. DETECTION ZONE yellow/cyan border & label (matching cloud video stream)
-    const zoneX1 = offsetX + 0.005 * renderedW
-    const zoneY1 = offsetY + 0.01 * renderedH
-    const zoneX2 = offsetX + 0.995 * renderedW
-    const zoneY2 = offsetY + 0.99 * renderedH
+    // 0. DETECTION ZONE yellow border & label (matching uploaded video stream)
+    const zoneX1 = offsetX + 0.01 * renderedW
+    const zoneY1 = offsetY + 0.04 * renderedH
+    const zoneX2 = offsetX + 0.99 * renderedW
+    const zoneY2 = offsetY + 0.96 * renderedH
     const zoneW = zoneX2 - zoneX1
     const zoneH = zoneY2 - zoneY1
 
@@ -1311,8 +1317,9 @@ export default function HenCombTrackingPage() {
     const hudW = Math.min(230, cw * 0.48)
     const hudH = 78
     const hudX = 14
-    const hudY = 74
+    const hudY = isFullScreenVideo ? 74 : 16
 
+    ctx.beginPath()
     ctx.fillStyle = 'rgba(0, 0, 0, 0.78)'
     if (typeof (ctx as any).roundRect === 'function') {
       (ctx as any).roundRect(hudX, hudY, hudW, hudH, 10)
@@ -1324,7 +1331,7 @@ export default function HenCombTrackingPage() {
     ctx.lineWidth = 1.2
     ctx.stroke()
 
-    const curSec = (video && !isNaN(video.currentTime)) ? video.currentTime : ((Date.now() - startTimeRef.current) / 1000)
+    const curSec = (video && !isNaN(video.currentTime) && video.currentTime > 0) ? video.currentTime : ((Date.now() - startTimeRef.current) / 1000)
     const durStr = (video && video.duration && !isNaN(video.duration)) ? ` / ${video.duration.toFixed(1)}s` : ''
 
     ctx.font = 'bold 12px monospace'
@@ -1333,11 +1340,11 @@ export default function HenCombTrackingPage() {
 
     ctx.font = 'bold 13px sans-serif'
     ctx.fillStyle = '#22c55e'
-    ctx.fillText(`HEN COMBS: ${liveCount || visibleCount}`, hudX + 12, hudY + 44)
+    ctx.fillText(`LIVE COMBS: ${liveCount || visibleCountRef.current}`, hudX + 12, hudY + 44)
 
     ctx.font = 'bold 15px sans-serif'
     ctx.fillStyle = '#facc15'
-    ctx.fillText(`TOTAL COUNTED: ${totalCount}`, hudX + 12, hudY + 66)
+    ctx.fillText(`TOTAL COUNTED: ${totalCountRef.current}`, hudX + 12, hudY + 66)
   }
 
   // ─── FULL SCREEN PORTAL COMPONENT FOR LIVE CAMERA ───
@@ -1366,64 +1373,45 @@ export default function HenCombTrackingPage() {
           touchAction: 'none'
         }}
       >
-        {/* Full-Screen Video / Server-Rendered OpenCV Stream */}
-        {liveAnnotatedFrame ? (
-          <img
-            src={liveAnnotatedFrame}
-            style={{
-              position: 'absolute',
-              top: 0,
-              left: 0,
-              width: '100%',
-              height: '100%',
-              objectFit: fitMode,
-              backgroundColor: '#000'
-            }}
-            alt="Full Screen AI Comb Stream"
-          />
-        ) : (
-          <video
-            ref={videoRef}
-            playsInline
-            autoPlay
-            muted
-            onLoadedMetadata={() => {
-              runningRef.current = true
-              startLoop()
-              sendLiveFrame(0)
-            }}
-            onPlay={() => {
-              runningRef.current = true
-              startLoop()
-              sendLiveFrame(frameNumberRef.current + 1)
-            }}
-            style={{
-              position: 'absolute',
-              top: 0,
-              left: 0,
-              width: '100%',
-              height: '100%',
-              objectFit: fitMode,
-              backgroundColor: '#000'
-            }}
-          />
-        )}
+        {/* Full-Screen Live Video + Real-Time AI Canvas Overlay (Always mounted so loop never freezes!) */}
+        <video
+          ref={videoRef}
+          playsInline
+          autoPlay
+          muted
+          onLoadedMetadata={() => {
+            runningRef.current = true
+            startLoop()
+            sendLiveFrame(0)
+          }}
+          onPlay={() => {
+            runningRef.current = true
+            startLoop()
+            sendLiveFrame(frameNumberRef.current + 1)
+          }}
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: '100%',
+            height: '100%',
+            objectFit: fitMode,
+            backgroundColor: '#000'
+          }}
+        />
 
-        {/* Full-Screen AI Bounding Box Canvas Overlay */}
-        {!liveAnnotatedFrame && (
-          <canvas
-            ref={overlayRef}
-            style={{
-              position: 'absolute',
-              top: 0,
-              left: 0,
-              width: '100%',
-              height: '100%',
-              pointerEvents: 'none',
-              zIndex: 2
-            }}
-          />
-        )}
+        <canvas
+          ref={overlayRef}
+          style={{
+            position: 'absolute',
+            top: 0,
+            left: 0,
+            width: '100%',
+            height: '100%',
+            pointerEvents: 'none',
+            zIndex: 2
+          }}
+        />
 
         {/* ─── Top Floating HUD Bar ─── */}
         <div
@@ -2729,20 +2717,14 @@ export default function HenCombTrackingPage() {
                   </div>
                 ) : streamMode === 'camera' ? (
                   <div style={{ position: 'relative', width: '100%', height: '100%', minHeight: 440, display: 'flex', justifyContent: 'center', alignItems: 'center', background: '#0a0f1d' }}>
-                    {liveAnnotatedFrame ? (
-                      <img
-                        src={liveAnnotatedFrame}
-                        style={{ maxWidth: '100%', maxHeight: '75vh', objectFit: fitMode }}
-                        alt="Live AI Comb Stream"
-                      />
-                    ) : (
+                    {!isFullScreenVideo && (
                       <>
                         <video
                           ref={videoRef}
                           playsInline
                           autoPlay
                           muted
-                          style={{ maxWidth: '100%', maxHeight: '75vh', objectFit: fitMode }}
+                          style={{ width: '100%', height: '100%', maxHeight: '75vh', objectFit: fitMode }}
                         />
                         <canvas
                           ref={overlayRef}
