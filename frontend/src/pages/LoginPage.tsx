@@ -208,11 +208,7 @@ export default function LoginPage() {
             </button>
           </form>
 
-          {/* Demo accounts section */}
-          <div className="demo-section">
-            <div className="demo-divider">
-              <span>{t('login.demoAccounts')}</span>
-            </div>
+          <div className="demo-section" style={{ marginTop: 18 }}>
             <div className="demo-grid">
               {demoAccounts.map(acc => (
                 <button
@@ -230,7 +226,7 @@ export default function LoginPage() {
 
           {/* Mobile Footer Note */}
           <div className="auth-footer-note">
-            <span>🔒 256-bit Encrypted • KR Group Poultry Intelligence</span>
+            <span>KR Group Poultry Intelligence</span>
           </div>
 
         </div>
