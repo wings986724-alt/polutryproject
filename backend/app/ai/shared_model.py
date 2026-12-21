@@ -8,15 +8,26 @@ import gc
 import torch
 import numpy as np
 
-# Optimal threads for local multi-core PC (falls back to 2 on Render)
-if os.environ.get("RENDER") == "true":
-    torch.set_num_threads(2)
+_IS_CLOUD = bool(
+    os.environ.get("RENDER") == "true"
+    or os.environ.get("RAILWAY_ENVIRONMENT")
+    or os.environ.get("RAILWAY_SERVICE_NAME")
+    or os.environ.get("RAILWAY_PROJECT_ID")
+)
+
+# Optimal threads: strict 1-thread on cloud containers to avoid Linux OpenMP/ORT deadlock & OOM
+if _IS_CLOUD:
+    torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except Exception:
+        pass
 else:
     torch.set_num_threads(min(6, os.cpu_count() or 4))
-try:
-    torch.set_num_interop_threads(2)
-except Exception:
-    pass
+    try:
+        torch.set_num_interop_threads(2)
+    except Exception:
+        pass
 torch.set_grad_enabled(False)
 
 _SHARED_MODEL = None

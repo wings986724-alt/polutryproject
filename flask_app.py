@@ -15,7 +15,7 @@ IS_CLOUD_ENV = bool(
     or os.environ.get("RAILWAY_PROJECT_ID")
 )
 if hasattr(cv2, 'setNumThreads'):
-    cv2.setNumThreads(2)
+    cv2.setNumThreads(1 if IS_CLOUD_ENV else 2)
 if os.name == 'nt':
     try:
         import ctypes
@@ -82,53 +82,70 @@ if not os.path.exists(MODEL_PATH):
         ]
         MODEL_PATH = next((p for p in nano_paths if os.path.exists(p)), 'yolov8n.pt')
 
+import threading
+
 model = None
 ort_session = None
 ort_input_name = None
+_model_init_lock = threading.Lock()
+
+def _mjpeg_part(frame_bytes: bytes) -> bytes:
+    """Format one MJPEG multipart frame with explicit Content-Length for instant browser/proxy flush."""
+    return (
+        b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: '
+        + str(len(frame_bytes)).encode('ascii')
+        + b'\r\n\r\n'
+        + frame_bytes
+        + b'\r\n'
+    )
 
 def get_tracking_model():
     global model, ort_session, ort_input_name
     if ort_session is not None or model is not None:
         return ort_session if ort_session is not None else model
 
-    if MODEL_PATH.endswith('.onnx') and os.path.exists(MODEL_PATH):
-        try:
-            import onnxruntime as ort
-            sess_opts = ort.SessionOptions()
-            sess_opts.intra_op_num_threads = 2 if IS_CLOUD_ENV else min(4, os.cpu_count() or 2)
-            sess_opts.inter_op_num_threads = 1
-            sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-            try:
-                sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
-            except Exception:
-                pass
-            ort_session = ort.InferenceSession(MODEL_PATH, sess_opts, providers=['CPUExecutionProvider'])
-            ort_input_name = ort_session.get_inputs()[0].name
-            dummy = np.zeros((1, 3, 352, 352), dtype=np.float32)
-            ort_session.run(None, {ort_input_name: dummy})
-            print(f"[TRACKER] Direct ONNX runtime loaded & warmed up from {MODEL_PATH}!")
-            return ort_session
-        except Exception as e:
-            print(f"[TRACKER] Notice: Direct ONNX load error: {e}")
+    with _model_init_lock:
+        if ort_session is not None or model is not None:
+            return ort_session if ort_session is not None else model
 
-    try:
-        import sys
-        b_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), 'backend'))
-        if b_dir not in sys.path:
-            sys.path.insert(0, b_dir)
-        from app.ai.shared_model import get_shared_model
-        model = get_shared_model(MODEL_PATH)
-    except Exception:
+        if MODEL_PATH.endswith('.onnx') and os.path.exists(MODEL_PATH):
+            try:
+                import onnxruntime as ort
+                sess_opts = ort.SessionOptions()
+                sess_opts.intra_op_num_threads = 1 if IS_CLOUD_ENV else min(4, os.cpu_count() or 2)
+                sess_opts.inter_op_num_threads = 1
+                sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+                try:
+                    sess_opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                except Exception:
+                    pass
+                ort_session = ort.InferenceSession(MODEL_PATH, sess_opts, providers=['CPUExecutionProvider'])
+                ort_input_name = ort_session.get_inputs()[0].name
+                dummy = np.zeros((1, 3, 352, 352), dtype=np.float32)
+                ort_session.run(None, {ort_input_name: dummy})
+                print(f"[TRACKER] Direct ONNX runtime loaded & warmed up from {MODEL_PATH}!")
+                return ort_session
+            except Exception as e:
+                print(f"[TRACKER] Notice: Direct ONNX load error: {e}")
+
         try:
-            from ultralytics import YOLO
-            print(f"[FLASK] Loading model directly from {MODEL_PATH}...")
-            model = YOLO(MODEL_PATH, task="detect") if MODEL_PATH.endswith(".onnx") else YOLO(MODEL_PATH)
-            dummy = np.zeros((352, 352, 3), dtype=np.uint8)
-            model.predict(dummy, imgsz=352, conf=0.1, verbose=False)
-        except Exception as e:
-            print(f"[FLASK] Error loading model: {e}")
-            model = None
-    return model
+            import sys
+            b_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), 'backend'))
+            if b_dir not in sys.path:
+                sys.path.insert(0, b_dir)
+            from app.ai.shared_model import get_shared_model
+            model = get_shared_model(MODEL_PATH)
+        except Exception:
+            try:
+                from ultralytics import YOLO
+                print(f"[FLASK] Loading model directly from {MODEL_PATH}...")
+                model = YOLO(MODEL_PATH, task="detect") if MODEL_PATH.endswith(".onnx") else YOLO(MODEL_PATH)
+                dummy = np.zeros((352, 352, 3), dtype=np.uint8)
+                model.predict(dummy, imgsz=352, conf=0.1, verbose=False)
+            except Exception as e:
+                print(f"[FLASK] Error loading model: {e}")
+                model = None
+        return model
 
 CONF_THRESHOLD = 0.25
 IOU_THRESHOLD = 0.45
@@ -138,8 +155,6 @@ MAX_FAST_MATCH_DISTANCE = 400
 
 def center_of(box):
     return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
-
-import threading
 
 active_stream_session_id = 0
 stream_registry = {}
@@ -367,6 +382,11 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
     def extract_combs(f_img, conf_thresh=0.045, imgsz=None, allow_rescue_fallback=False, sess_override=None):
         if imgsz is None:
             imgsz = ai_imgsz
+        # Cap oversized 1080p/4K frames cleanly to 1280px max dim so cloud RAM & decode stay lean
+        eh, ew = f_img.shape[:2]
+        if max(ew, eh) > 1280:
+            es = 1280.0 / float(max(ew, eh))
+            f_img = cv2.resize(f_img, (int(round(ew * es)), int(round(eh * es))), interpolation=cv2.INTER_LINEAR)
         import sys
         _b_dir = _this_dir if os.path.isdir(os.path.join(_this_dir, "app", "ai")) else os.path.join(_this_dir, "backend")
         if _b_dir not in sys.path:
@@ -445,8 +465,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
         cv2.putText(init_disp, "CONNECTING AI COMB STREAM...", (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (0, 255, 0), 2, cv2.LINE_AA)
         ret0, buf0 = cv2.imencode('.jpg', init_disp, [int(cv2.IMWRITE_JPEG_QUALITY), 50 if is_cloud else 65])
         if ret0:
-            yield (b'--frame\r\n'
-                   b'Content-Type: image/jpeg\r\n\r\n' + buf0.tobytes() + b'\r\n')
+            yield _mjpeg_part(buf0.tobytes())
     except Exception:
         pass
 
@@ -602,8 +621,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                             if not _is_stream_active():
                                 break
                             time.sleep(0.1)
-                            yield (b'--frame\r\n'
-                                   b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+                            yield _mjpeg_part(frame_bytes)
                 except Exception:
                     pass
                 break
@@ -1109,8 +1127,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                 time.sleep(0.002)
 
             
-            yield (b'--frame\r\n'
-                   b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+            yield _mjpeg_part(frame_bytes)
     finally:
         ai_running = False
         try:

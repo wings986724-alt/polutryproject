@@ -20,6 +20,10 @@ class OpticalHenTracker:
         self.MODEL_PATH = model_path
 
         try:
+            import os, sys
+            _b_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
+            if _b_dir not in sys.path:
+                sys.path.insert(0, _b_dir)
             import flask_app
             self.model = flask_app.get_tracking_model()
         except Exception:

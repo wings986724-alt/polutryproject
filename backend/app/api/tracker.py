@@ -244,15 +244,57 @@ def tracker_check_video(filename: str, size: Optional[int] = Query(None)):
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
+
+
+def _save_uploaded_video_sync(actual_file: UploadFile) -> str:
+    """Save uploaded video once to UPLOAD_DIR off the event loop and prune stale uploads."""
+    import re
+    raw_name = actual_file.filename or "video.mp4"
+    clean_name = re.sub(r'[^a-zA-Z0-9_.-]', '_', Path(raw_name).name) or "video.mp4"
+    safe_filename = f"upload_{int(time.time() * 1000)}_{clean_name}"
+    temp_path = UPLOAD_DIR / safe_filename
+    part_path = temp_path.with_suffix(temp_path.suffix + f".{os.getpid()}_{int(time.time() * 1000)}.part")
+
+    with open(part_path, "wb") as buffer:
+        try:
+            actual_file.file.seek(0)
+        except Exception:
+            pass
+        shutil.copyfileobj(actual_file.file, buffer, length=1024 * 1024)
+
+    if temp_path.exists():
+        try:
+            temp_path.unlink()
+        except Exception:
+            pass
+    shutil.move(str(part_path), str(temp_path))
+
+    # Keep ephemeral container disk lean by pruning old upload_* files beyond newest 15
+    try:
+        uploads = sorted(
+            [p for p in UPLOAD_DIR.glob("upload_*") if p.is_file()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for stale in uploads[15:]:
+            try:
+                stale.unlink()
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    return safe_filename
+
 
 @router.post("/upload")
 async def tracker_upload(
     request: Request,
     file: Optional[UploadFile] = File(None),
-    video: Optional[UploadFile] = File(None)
+    video: Optional[UploadFile] = File(None),
 ):
     try:
-        import re
         actual_file = file or video
         if actual_file is None:
             form = await request.form()
@@ -264,54 +306,10 @@ async def tracker_upload(
         if actual_file is None:
             return JSONResponse(status_code=400, content={"success": False, "error": "No video file provided in upload"})
 
-        raw_name = actual_file.filename or "video.mp4"
-        clean_name = re.sub(r'[^a-zA-Z0-9_.-]', '_', Path(raw_name).name) or "video.mp4"
-        safe_filename = f"upload_{int(time.time() * 1000)}_{clean_name}"
-        temp_path = UPLOAD_DIR / safe_filename
-        part_path = temp_path.with_suffix(temp_path.suffix + f".{os.getpid()}_{int(time.time()*1000)}.part")
-        
-        with open(part_path, "wb") as buffer:
-            try:
-                actual_file.file.seek(0)
-            except Exception:
-                pass
-            shutil.copyfileobj(actual_file.file, buffer, length=1024*1024)
-            
-        if temp_path.exists():
-            try:
-                temp_path.unlink()
-            except Exception:
-                pass
-        shutil.move(str(part_path), str(temp_path))
-
-        # Mirror uploaded video across all server upload paths so it is accessible everywhere
-        mirror_dirs = [
-            PROJECT_ROOT / "backend" / "uploads",
-            PROJECT_ROOT / "uploads",
-            Path("uploads").resolve(),
-            Path("backend/uploads").resolve(),
-        ]
-        for md in mirror_dirs:
-            try:
-                md.mkdir(parents=True, exist_ok=True)
-                dest = md / safe_filename
-                if str(dest) != str(temp_path):
-                    shutil.copy2(str(temp_path), str(dest))
-            except Exception:
-                pass
-
-        # Reset counts and tracker state for this new video so count starts fresh from beginning
-        global global_live_tracker
-        if global_live_tracker is not None:
-            global_live_tracker.reset_state()
+        safe_filename = await run_in_threadpool(_save_uploaded_video_sync, actual_file)
         if flask_app:
-            flask_app.current_total_count = 0
-            flask_app.current_live_count = 0
-            flask_app.is_video_streaming = True
-            flask_app.active_stream = str(temp_path)
-            flask_app.active_stream_session_id = getattr(flask_app, 'active_stream_session_id', 0) + 1
+            flask_app.active_stream = str(UPLOAD_DIR / safe_filename)
 
-        # Return immediately so upload finishes in milliseconds without CPU bottleneck
         return {"success": True, "filename": safe_filename}
     except Exception as e:
         return JSONResponse(status_code=500, content={"success": False, "error": str(e)})

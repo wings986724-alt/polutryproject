@@ -51,6 +51,9 @@ export default function HenCombTrackingPage() {
   const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null)
   const currentVideoFilenameRef = useRef<string | null>(null)
   const autoSavedRunKeyRef = useRef<string | null>(null)
+  const streamHasLoadedRef = useRef<boolean>(false)
+  const seenActiveStreamRef = useRef<boolean>(false)
+  const streamRetryCountRef = useRef<number>(0)
 
   // Dynamic Backend State (works on Localhost & Railway)
   const [selectedBackendChoice, setSelectedBackendChoice] = useState<BackendChoice>(() => getSelectedBackendChoice())
@@ -365,13 +368,16 @@ export default function HenCombTrackingPage() {
         const resp = await fetch(`${activeBackendUrl}/stream_count?sid=${encodeURIComponent(clientSidRef.current)}`, { cache: 'no-store' })
         const data = await resp.json()
         if (data && data.success) {
-          setIsStreamLoading(false)
           setTotalCount(data.count)
           if (data.live_count !== undefined) {
             setVisibleCount(data.live_count)
           }
           if (data.is_streaming === true) {
             seenActive = true
+            if ((Number(data.count) || 0) > 0 || streamHasLoadedRef.current) {
+              seenActiveStreamRef.current = true
+              setIsStreamLoading(false)
+            }
           }
           // Detect video completion via backend flag only after active streaming was observed
           if (data.is_streaming === false && seenActive && currentSessionSource === 'UPLOADED_VIDEO' && !videoComplete) {
@@ -554,6 +560,11 @@ export default function HenCombTrackingPage() {
     setStreamMode('video')
     setStreamError(false)
     setVideoComplete(false)
+    streamHasLoadedRef.current = false
+    seenActiveStreamRef.current = false
+    streamRetryCountRef.current = 0
+    setUploadStatusText(`Preparing ${file.name.substring(0, 22)}...`)
+    setUploadProgress(0)
 
     // Reset counts on backend synchronously so previous stream cannot race new upload
     const activeBackendUrl = getTrackerBaseUrl()
@@ -575,7 +586,7 @@ export default function HenCombTrackingPage() {
         setCurrentVideoFilename(checkData.filename)
         currentVideoFilenameRef.current = checkData.filename
         startTimeRef.current = Date.now()
-        setIsStreamLoading(false)
+        setIsStreamLoading(true)
         setActiveLoadingCard(null)
         setUploadProgress(null)
         setUploadStatusText(null)
@@ -585,7 +596,7 @@ export default function HenCombTrackingPage() {
       }
     } catch (_) { }
 
-    // STEP 2: If new file, upload seamlessly in background without any intrusive loading screen
+    // STEP 2: Upload video with live progress bar
     try {
       const formData = new FormData()
       formData.append('file', file)
@@ -593,12 +604,13 @@ export default function HenCombTrackingPage() {
       const uploadData = await new Promise<{ success: boolean; filename: string }>((resolve, reject) => {
         const xhr = new XMLHttpRequest()
         xhrRef.current = xhr
+        xhr.timeout = 240000
 
         // Show upload progress INSIDE the black video area (not a blocking overlay)
         xhr.upload.onprogress = (evt) => {
           if (evt.lengthComputable) {
             const pct = Math.round((evt.loaded / evt.total) * 100)
-            setUploadStatusText(`Uploading ${file.name.substring(0, 22)}... ${pct}%`)
+            setUploadStatusText(pct >= 100 ? 'Processing video on server...' : `Uploading ${file.name.substring(0, 22)}... ${pct}%`)
             setUploadProgress(pct)
           }
         }
@@ -626,6 +638,13 @@ export default function HenCombTrackingPage() {
           reject(new Error('Network error during video upload. Please check connection.'))
         }
 
+        xhr.ontimeout = () => {
+          xhrRef.current = null
+          setUploadStatusText(null)
+          setUploadProgress(null)
+          reject(new Error('Upload timed out. Please try a shorter video or check connection.'))
+        }
+
         xhr.open('POST', `${activeBackendUrl}/upload`, true)
         xhr.send(formData)
       })
@@ -637,7 +656,7 @@ export default function HenCombTrackingPage() {
       startTimeRef.current = Date.now()
 
       // Start stream immediately for the newly uploaded file
-      setIsStreamLoading(false)
+      setIsStreamLoading(true)
       setActiveLoadingCard(null)
       setUploadProgress(null)
       setUploadStatusText(null)
@@ -2750,6 +2769,8 @@ export default function HenCombTrackingPage() {
                         style={{ maxWidth: '100%', maxHeight: '75vh', objectFit: 'contain' }}
                         alt="AI Comb Tracking Stream"
                         onLoad={() => {
+                          streamHasLoadedRef.current = true
+                          streamRetryCountRef.current = 0
                           setIsStreamLoading(false)
                           setActiveLoadingCard(null)
                           setUploadProgress(null)
@@ -2757,8 +2778,22 @@ export default function HenCombTrackingPage() {
                         }}
                         onError={() => {
                           if (currentSessionSource === 'UPLOADED_VIDEO') {
-                            // Uploaded video finished — show completion state, do NOT loop
-                            setVideoComplete(true)
+                            if (streamHasLoadedRef.current || seenActiveStreamRef.current) {
+                              setVideoComplete(true)
+                            } else if (streamRetryCountRef.current < 2) {
+                              streamRetryCountRef.current += 1
+                              setTimeout(() => {
+                                setStreamUrl(prev => {
+                                  if (!prev) return prev
+                                  const base = prev.split('?')[0]
+                                  return `${base}?t=${Date.now()}&sid=${clientSidRef.current}`
+                                })
+                              }, 1500)
+                            } else {
+                              setIsStreamLoading(false)
+                              setStreamError(true)
+                              setErrorMsg('Unable to start AI stream on server. Please retry uploading.')
+                            }
                           } else {
                             // Demo/camera stream dropped — retry reconnect after 1.5s
                             setTimeout(() => {
@@ -2772,6 +2807,26 @@ export default function HenCombTrackingPage() {
                         }}
                       />
                     ) : null}
+                    {/* Upload / Stream Connecting Overlay */}
+                    {!videoComplete && (uploadProgress !== null || isStreamLoading) && (
+                      <div style={{
+                        position: 'absolute', inset: 0,
+                        display: 'flex', flexDirection: 'column',
+                        alignItems: 'center', justifyContent: 'center',
+                        background: 'rgba(10,15,29,0.78)',
+                        borderRadius: 14, zIndex: 15, gap: 14, padding: 20
+                      }}>
+                        <div className="spinner" style={{ width: 38, height: 38, borderColor: 'rgba(16,185,129,0.2)', borderTopColor: '#10b981' }} />
+                        <div style={{ color: '#e2e8f0', fontWeight: 700, fontSize: '0.95rem', textAlign: 'center' }}>
+                          {uploadStatusText || 'Connecting AI Comb Detection Stream...'}
+                        </div>
+                        {uploadProgress !== null && (
+                          <div style={{ width: 'min(320px, 85%)', height: 8, background: 'rgba(255,255,255,0.12)', borderRadius: 999, overflow: 'hidden' }}>
+                            <div style={{ width: `${Math.min(100, Math.max(4, uploadProgress))}%`, height: '100%', background: '#10b981', transition: 'width 0.2s ease' }} />
+                          </div>
+                        )}
+                      </div>
+                    )}
                     {/* Video Complete overlay — shown when uploaded video finishes */}
                     {videoComplete && (
                       <div style={{

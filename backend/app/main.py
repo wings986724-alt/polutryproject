@@ -170,8 +170,8 @@ async def api_version():
     return {
         "status": "healthy",
         "version": settings.APP_VERSION,
-        "build": "live_camera_uploaded_parity_v10",
-        "deploy_time": "2026-12-12T16:35:00+05:30",
+        "build": "railway_upload_stream_fix_v11",
+        "deploy_time": "2026-12-21T14:05:00+05:30",
     }
 
 
