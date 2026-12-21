@@ -170,8 +170,8 @@ async def api_version():
     return {
         "status": "healthy",
         "version": settings.APP_VERSION,
-        "build": "railway_upload_stream_fix_v11",
-        "deploy_time": "2026-12-21T14:05:00+05:30",
+        "build": "comb_plastic_filter_v12",
+        "deploy_time": "2026-12-21T15:10:00+05:30",
     }
 
 

@@ -276,6 +276,26 @@ def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, tar
                 if cy <= 2 or cy >= out_h - 2 or cx <= 2 or cx >= out_w - 2:
                     continue
 
+                # Reject hyper-saturated synthetic red/orange plastic objects (e.g. red cage drinker cups)
+                # inside the snapped comb box while preserving biological hen combs.
+                if conf < 0.35:
+                    sx1 = max(0, int((cx - hw) / scale_x_det))
+                    sy1 = max(0, int((cy - hh) / scale_y_det))
+                    sx2 = min(work_w, int((cx + hw) / scale_x_det))
+                    sy2 = min(work_h, int((cy + hh) / scale_y_det))
+                    if sx2 > sx1 and sy2 > sy1:
+                        s_bh = h_ch[sy1:sy2, sx1:sx2]
+                        s_bs = s_ch[sy1:sy2, sx1:sx2]
+                        s_bv = v_ch[sy1:sy2, sx1:sx2]
+                        s_rm = ((s_bh <= 13) | (s_bh >= 162)) & (s_bs >= 36) & (s_bv >= 24)
+                        if np.any(s_rm):
+                            fg_s_vals = s_bs[s_rm]
+                            fg_med_s = float(np.median(fg_s_vals))
+                            fg_s180_frac = float(np.mean(fg_s_vals >= 180.0))
+                            fg_med_gb = float(np.median(g_ch[sy1:sy2, sx1:sx2][s_rm] - b_ch[sy1:sy2, sx1:sx2][s_rm]))
+                            if fg_med_s >= 175.0 and fg_s180_frac >= 0.45 and fg_med_gb >= 16.0:
+                                continue
+
                 candidates.append({
                     "box": [cx - hw, cy - hh, cx + hw, cy + hh],
                     "center": (cx, cy),
@@ -374,8 +394,16 @@ def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, tar
                 med_r = float(np.median(roi_r))
                 med_rg = float(np.median(r_ch[ry:ry + rh, rx:rx + rw][roi_fg] - roi_g))
                 med_rb = float(np.median(r_ch[ry:ry + rh, rx:rx + rw][roi_fg] - roi_b))
-                mean_s = float(np.mean(s_ch[ry:ry + rh, rx:rx + rw][roi_fg]))
+                roi_s_vals = s_ch[ry:ry + rh, rx:rx + rw][roi_fg]
+                mean_s = float(np.mean(roi_s_vals))
+                p90_s = float(np.percentile(roi_s_vals, 90))
+                s180_frac = float(np.mean(roi_s_vals >= 180.0))
                 if med_r < 65.0 or mean_s < 42.0:
+                    continue
+
+                # Synthetic Plastic Object Guard: reject unnaturally saturated red/orange cage products
+                # (e.g. plastic nipple drinker cups, feeders, markers) with extreme HSV saturation.
+                if p90_s >= 192.0 or s180_frac >= 0.20:
                     continue
 
                 # Dual Biological Signature Gate: rejects orange chicken feet/legs (medH=4..12, G>B), feed pellets & wire
