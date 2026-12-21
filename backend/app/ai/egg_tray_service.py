@@ -141,7 +141,30 @@ def nms_boxes(boxes: np.ndarray, confs: np.ndarray, iou_thresh: float = 0.30) ->
     return boxes[keep], confs[keep]
 
 
-def filter_and_validate_side_boxes(boxes: np.ndarray, confs: np.ndarray, img_shape: tuple) -> List[Tuple[np.ndarray, np.ndarray]]:
+def _box_visual_stats(hsv_img: np.ndarray, box: np.ndarray) -> Tuple[float, float, float, float]:
+    """Computes saturated-tray fraction, bright-white-egg fraction, warm-brown-egg fraction, and brightness std inside a box."""
+    h_img, w_img = hsv_img.shape[:2]
+    x1 = max(0, min(w_img - 1, int(box[0])))
+    y1 = max(0, min(h_img - 1, int(box[1])))
+    x2 = max(x1 + 1, min(w_img, int(box[2])))
+    y2 = max(y1 + 1, min(h_img, int(box[3])))
+    crop = hsv_img[y1:y2, x1:x2]
+    if crop.size == 0:
+        return 0.0, 0.0, 0.0, 0.0
+    h, s, v = crop[:, :, 0], crop[:, :, 1], crop[:, :, 2]
+    sat_frac = float(np.mean((s >= 55) & (v >= 35)))
+    white_egg_frac = float(np.mean((s <= 55) & (v >= 170)))
+    warm_egg_frac = float(np.mean((h <= 26) & (s >= 35) & (v >= 60)))
+    val_std = float(np.std(v))
+    return sat_frac, white_egg_frac, warm_egg_frac, val_std
+
+
+def filter_and_validate_side_boxes(
+    boxes: np.ndarray,
+    confs: np.ndarray,
+    img_shape: tuple,
+    img: Optional[np.ndarray] = None,
+) -> List[Tuple[np.ndarray, np.ndarray]]:
     """
     Strictly filters out background clutter (road cracks, ground shadows, trees, poles):
     1. Aspect ratio: in side view, a tray is a thin horizontal slice (AR >= 2.0).
@@ -204,8 +227,11 @@ def filter_and_validate_side_boxes(boxes: np.ndarray, confs: np.ndarray, img_sha
             current_confs = [c_confs[idx]]
     columns.append((current_col, current_confs))
 
-    # 4. Vertical continuity, intra-column duplicate removal, and 1-tray gap interpolation
-    valid_columns: List[Tuple[np.ndarray, np.ndarray]] = []
+    hsv_img = cv2.cvtColor(img, cv2.COLOR_BGR2HSV) if img is not None else None
+    img_h = float(img_shape[0]) if img_shape is not None and len(img_shape) >= 1 else 0.0
+
+    # 4. Vertical continuity, intra-column duplicate removal, and visual tray validation
+    raw_valid_columns: List[Tuple[np.ndarray, np.ndarray, float]] = []
     for col_b_list, col_c_list in columns:
         col_boxes = np.array(col_b_list)
         col_confs = np.array(col_c_list)
@@ -262,6 +288,45 @@ def filter_and_validate_side_boxes(boxes: np.ndarray, confs: np.ndarray, img_sha
         filtered_col = col_boxes[keep]
         filtered_confs = col_confs[keep]
 
+        # Visual verification against bare cement/brick walls when RAW image pixels are available
+        col_med_sat = 0.0
+        col_med_xc = float(np.median((filtered_col[:, 0] + filtered_col[:, 2]) / 2.0)) if len(filtered_col) > 0 else 0.0
+        col_w_med = float(np.median(filtered_col[:, 2] - filtered_col[:, 0])) if len(filtered_col) > 0 else 1.0
+        if hsv_img is not None and len(filtered_col) > 0:
+            stats = [_box_visual_stats(hsv_img, b) for b in filtered_col]
+            sats = [st[0] for st in stats]
+            whites = [st[1] for st in stats]
+            warms = [st[2] for st in stats]
+            col_med_sat = float(np.median(sats))
+            med_white = float(np.median(whites))
+            med_warm = float(np.median(warms))
+            max_col_conf = float(np.max(filtered_confs))
+            # Reject whole column if it lacks tray/egg visual content or is weak wall/concrete clutter
+            if (col_med_sat < 0.18 and med_white < 0.14 and med_warm < 0.25) or (max_col_conf < 0.38 and col_med_sat < 0.35):
+                continue
+
+            # Drop weak wall / back-row / shifted boxes perched above the real stack edge
+            if col_med_sat >= 0.40 and len(filtered_col) >= 5:
+                non_tray = np.ones(len(filtered_col), dtype=bool)
+                for idx_i in range(min(3, len(filtered_col) - 4)):
+                    b_sat = sats[idx_i]
+                    b_xc = float(filtered_col[idx_i, 0] + filtered_col[idx_i, 2]) / 2.0
+                    dx_ratio = abs(b_xc - col_med_xc) / max(1.0, col_w_med)
+                    if (
+                        b_sat < col_med_sat * 0.26
+                        or (filtered_confs[idx_i] < 0.34 and (b_sat < col_med_sat * 0.55 or dx_ratio > 0.13))
+                    ):
+                        non_tray[idx_i] = False
+                    else:
+                        break
+                filtered_col = filtered_col[non_tray]
+                filtered_confs = filtered_confs[non_tray]
+                if len(filtered_col) >= 4:
+                    yc_now = (filtered_col[:, 1] + filtered_col[:, 3]) / 2
+                    if (yc_now[1] - yc_now[0]) > (box_h * 1.65) and filtered_confs[0] < 0.35:
+                        filtered_col = filtered_col[1:]
+                        filtered_confs = filtered_confs[1:]
+
         # Trim low-confidence boundary shadows (e.g., floor/ceiling edge hallucinations) while preserving shadowed interior trays
         while len(filtered_col) >= 4 and filtered_confs[0] < 0.22:
             filtered_col = filtered_col[1:]
@@ -292,8 +357,25 @@ def filter_and_validate_side_boxes(boxes: np.ndarray, confs: np.ndarray, img_sha
         if len(filtered_col) < 3:
             continue
 
-        # Append only genuine model detections (no synthetic interpolated boxes)
-        valid_columns.append((filtered_col, filtered_confs))
+        raw_valid_columns.append((filtered_col, filtered_confs, col_med_sat))
+
+    # Cross-column sanity check: reject tiny low-confidence background wall clusters floating high above real stacks
+    if len(raw_valid_columns) >= 2:
+        max_col_len = max(len(cb) for cb, _, _ in raw_valid_columns)
+        valid_columns = []
+        for cb, cc, med_sat in raw_valid_columns:
+            if (
+                max_col_len >= 8
+                and len(cb) <= 4
+                and float(np.max(cc)) < 0.38
+                and img_h > 0
+                and float(np.max(cb[:, 3])) < img_h * 0.40
+                and med_sat < 0.25
+            ):
+                continue
+            valid_columns.append((cb, cc))
+    else:
+        valid_columns = [(cb, cc) for cb, cc, _ in raw_valid_columns]
 
     return valid_columns
 
@@ -319,13 +401,16 @@ def draw_validated_side_detections(img: np.ndarray, valid_columns: List[Tuple[np
     return annotated
 
 
-def filter_top_view_trays(boxes: np.ndarray, confs: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+def filter_top_view_trays(
+    boxes: np.ndarray,
+    confs: np.ndarray,
+    img: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
     """
     Strictly filters top view egg tray detections:
-    1. Rejects non-square detections (horizontal seams, split lines with AR > 1.50 or AR < 0.70).
-    2. Rejects tiny fragments / wire mesh clutter whose area is < 40% of median tray area.
-    3. Rejects low confidence clutter (< 0.50, with fallback to 0.40 only if zero candidates).
-    4. Applies Non-Maximum Suppression (IoU <= 0.30) to eliminate split horizontal overlapping boxes.
+    1. Rejects non-square detections (with controlled perspective recovery up to AR 2.40 for back-row egg trays).
+    2. Verifies real egg/tray visual content when image pixels are provided (rejects bare cement/brick walls).
+    3. Rejects undersized fragments and applies NMS (IoU <= 0.30).
     """
     if len(boxes) == 0:
         return np.array([]), np.array([])
@@ -335,30 +420,90 @@ def filter_top_view_trays(boxes: np.ndarray, confs: np.ndarray) -> Tuple[np.ndar
     aspect_ratios = widths / np.maximum(heights, 1)
     areas = widths * heights
 
-    # 1. Top view trays are roughly square (allow perspective foreshortening 0.62..1.55)
-    shape_mask = (aspect_ratios >= 0.62) & (aspect_ratios <= 1.55) & (confs >= 0.50)
+    hsv_img = cv2.cvtColor(img, cv2.COLOR_BGR2HSV) if img is not None else None
+    visual_ok = np.ones(len(boxes), dtype=bool)
+    backrow_ok = np.zeros(len(boxes), dtype=bool)
+    box_vstd = np.full(len(boxes), 65.0, dtype=np.float32)
+    if hsv_img is not None:
+        for idx_b, b in enumerate(boxes):
+            sat_f, white_f, warm_f, v_std = _box_visual_stats(hsv_img, b)
+            box_vstd[idx_b] = v_std
+            has_tray_or_eggs = (
+                (v_std >= 46.0)
+                and ((white_f >= 0.20) or (sat_f >= 0.18) or (warm_f >= 0.30))
+            )
+            visual_ok[idx_b] = has_tray_or_eggs
+            # Oblique back-row trays appear wider vertically foreshortened (AR up to 2.40) but contain dense eggs + rim
+            backrow_ok[idx_b] = (white_f >= 0.24 and sat_f >= 0.12 and v_std >= 52.0)
+
+    # 1. Top view trays are roughly square (allow foreshortened back-row egg trays up to AR 2.40 only when verified)
+    shape_mask = (
+        visual_ok
+        & (
+            ((aspect_ratios >= 0.62) & (aspect_ratios <= 1.62) & (confs >= 0.50))
+            | ((aspect_ratios > 1.62) & (aspect_ratios <= 2.40) & (confs >= 0.72) & backrow_ok)
+        )
+    )
     if np.sum(shape_mask) == 0:
-        shape_mask = (aspect_ratios >= 0.60) & (aspect_ratios <= 1.60) & (confs >= 0.38)
+        shape_mask = visual_ok & (aspect_ratios >= 0.60) & (aspect_ratios <= 1.62) & (confs >= 0.38)
 
     if np.sum(shape_mask) == 0:
         return np.array([]), np.array([])
 
     c_boxes = boxes[shape_mask]
     c_confs = confs[shape_mask]
+    c_vstd = box_vstd[shape_mask]
     c_widths = widths[shape_mask]
     c_areas = areas[shape_mask]
 
-    # 2. Relative Area Consistency: back/top-row perspective trays can be ~35% area of front-row trays
+    # Reject low-confidence flat wall/ceiling corner anomalies when real stacks are high confidence
+    if len(c_confs) >= 4 and float(np.median(c_confs)) >= 0.76:
+        non_wall = ~((c_confs < 0.68) & (c_vstd < 58.0))
+        if np.sum(non_wall) >= 3:
+            c_boxes = c_boxes[non_wall]
+            c_confs = c_confs[non_wall]
+            c_widths = c_widths[non_wall]
+            c_areas = c_areas[non_wall]
+
+    # 2. Relative Area Consistency: back/top-row perspective trays can be ~32% area of front-row trays
     ref_area = np.median(c_areas)
     ref_width = np.median(c_widths)
 
-    size_mask = (c_areas >= ref_area * 0.35) & (c_widths >= ref_width * 0.55)
+    size_mask = (c_areas >= ref_area * 0.32) & (c_widths >= ref_width * 0.55)
 
     final_boxes = c_boxes[size_mask]
     final_confs = c_confs[size_mask]
 
     # 3. Apply NMS (IoU <= 0.30) to eliminate overlapping split boxes
     nms_b, nms_c = nms_boxes(final_boxes, final_confs, iou_thresh=0.30)
+
+    # Remove overlapping / shifted duplicate detections on the same stack (containment > 48% or center-proximity < 45% width/height)
+    if len(nms_b) > 1:
+        order = np.argsort(-nms_c)
+        keep_ord = []
+        for idx_i in order:
+            bi = nms_b[idx_i]
+            ai = max(1.0, float((bi[2] - bi[0]) * (bi[3] - bi[1])))
+            cxi, cyi = (bi[0] + bi[2]) / 2.0, (bi[1] + bi[3]) / 2.0
+            wi, hi = max(1.0, float(bi[2] - bi[0])), max(1.0, float(bi[3] - bi[1]))
+            dup = False
+            for idx_k in keep_ord:
+                bk = nms_b[idx_k]
+                ak = max(1.0, float((bk[2] - bk[0]) * (bk[3] - bk[1])))
+                cxk, cyk = (bk[0] + bk[2]) / 2.0, (bk[1] + bk[3]) / 2.0
+                wk, hk = max(1.0, float(bk[2] - bk[0])), max(1.0, float(bk[3] - bk[1]))
+                ix1 = max(float(bi[0]), float(bk[0]))
+                iy1 = max(float(bi[1]), float(bk[1]))
+                ix2 = min(float(bi[2]), float(bk[2]))
+                iy2 = min(float(bi[3]), float(bk[3]))
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                if (inter / min(ai, ak)) > 0.48 or (abs(cxi - cxk) < min(wi, wk) * 0.45 and abs(cyi - cyk) < min(hi, hk) * 0.45):
+                    dup = True
+                    break
+            if not dup:
+                keep_ord.append(idx_i)
+        nms_b = nms_b[keep_ord]
+        nms_c = nms_c[keep_ord]
 
     # 4. Reject isolated roof/wall background anomalies detached from a contiguous tray grid
     if len(nms_b) >= 4:
@@ -401,15 +546,20 @@ def draw_validated_top_detections(img: np.ndarray, boxes: np.ndarray, confs: np.
     return annotated
 
 
-def detect_side_view_with_adaptive_thresholds(model: YOLO, side_img: np.ndarray) -> Tuple[np.ndarray, List[int], int]:
+def detect_side_view_with_adaptive_thresholds(
+    model: YOLO,
+    side_img: np.ndarray,
+    raw_img: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, List[int], int]:
     """
     Runs multi-threshold detection on side view with geometric and continuity filtering.
-    Eliminates all false positives on road cracks and trees.
+    Eliminates all false positives on road cracks, bare walls, and trees.
     """
     best_annotated = side_img.copy()
     best_col_heights: List[int] = []
     best_stack_height = 0
     max_detected = 0
+    visual_ref = raw_img if raw_img is not None else side_img
 
     for sz, conf in [(640, 0.12), (800, 0.12), (640, 0.18)]:
         res = model(side_img, conf=conf, iou=0.45, imgsz=sz, verbose=False)[0]
@@ -417,7 +567,7 @@ def detect_side_view_with_adaptive_thresholds(model: YOLO, side_img: np.ndarray)
         raw_confs = res.boxes.conf.cpu().numpy()
 
         if len(raw_boxes) > 0:
-            valid_cols = filter_and_validate_side_boxes(raw_boxes, raw_confs, side_img.shape)
+            valid_cols = filter_and_validate_side_boxes(raw_boxes, raw_confs, side_img.shape, img=visual_ref)
             total_valid_boxes = sum(len(cb) for cb, _ in valid_cols)
             if total_valid_boxes > max_detected:
                 max_detected = total_valid_boxes
@@ -466,6 +616,7 @@ def analyze_dual_egg_trays(img1_bytes: bytes, img2_bytes: bytes) -> Dict[str, An
     if view1 == "side" and view2 == "top":
         # Slot 1 is actually side view, Slot 2 is top view!
         side_img = img1
+        side_img_raw = img1_raw
         top_img = img2
         top_img_raw = img2_raw
         auto_swapped = True
@@ -473,10 +624,12 @@ def analyze_dual_egg_trays(img1_bytes: bytes, img2_bytes: bytes) -> Dict[str, An
         top_img = img1
         top_img_raw = img1_raw
         side_img = img2
+        side_img_raw = img2_raw
     else:
         # Fallback if both look similar: check aspect ratio
         if ar1 > ar2:
             side_img = img1
+            side_img_raw = img1_raw
             top_img = img2
             top_img_raw = img2_raw
             auto_swapped = True
@@ -484,14 +637,15 @@ def analyze_dual_egg_trays(img1_bytes: bytes, img2_bytes: bytes) -> Dict[str, An
             top_img = img1
             top_img_raw = img1_raw
             side_img = img2
+            side_img_raw = img2_raw
 
     # 1. Top View Detection (High-res 960px on CLAHE image so shadowed top-row trays are never missed)
     top_res = model(top_img, conf=0.30, iou=0.25, imgsz=960, verbose=False)[0]
     raw_top_boxes = top_res.boxes.xyxy.cpu().numpy()
     raw_top_confs = top_res.boxes.conf.cpu().numpy()
 
-    # Filter top view boxes: eliminates floor/roof outliers, wire mesh, and split overlaps
-    top_boxes, top_confs = filter_top_view_trays(raw_top_boxes, raw_top_confs)
+    # Filter top view boxes using raw un-CLAHE'd pixels: eliminates bare walls, ceiling corners, and split overlaps
+    top_boxes, top_confs = filter_top_view_trays(raw_top_boxes, raw_top_confs, img=top_img_raw)
     num_stacks = len(top_boxes)
 
     if num_stacks > 0:
@@ -499,8 +653,8 @@ def analyze_dual_egg_trays(img1_bytes: bytes, img2_bytes: bytes) -> Dict[str, An
     else:
         top_plotted = top_img.copy()
 
-    # 2. Side View Detection (Layer pitch & column heights with strict crack/noise elimination)
-    side_plotted, col_heights, stack_height = detect_side_view_with_adaptive_thresholds(model, side_img)
+    # 2. Side View Detection (Layer pitch & column heights with strict wall/crack elimination on raw pixels)
+    side_plotted, col_heights, stack_height = detect_side_view_with_adaptive_thresholds(model, side_img, raw_img=side_img_raw)
 
     num_columns_side = len(col_heights)
 
