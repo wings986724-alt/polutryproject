@@ -213,7 +213,8 @@ def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, tar
                     continue
 
                 # Focus strictly on the brightest crimson comb core inside the YOLO proposal
-                core_thresh = max(20.0, max_s * 0.60)
+                core_ratio = 0.68 if comb_px >= 5000 else 0.60
+                core_thresh = max(24.0 if comb_px >= 5000 else 20.0, max_s * core_ratio)
                 core_mask = (crop_s >= core_thresh).astype(np.uint8)
                 ys, xs = np.where(core_mask > 0)
                 if len(ys) < 3:
@@ -276,25 +277,32 @@ def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, tar
                 if cy <= 2 or cy >= out_h - 2 or cx <= 2 or cx >= out_w - 2:
                     continue
 
+                # Snapped comb box bounds in work_img coordinates
+                sx1 = max(0, int((cx - hw) / scale_x_det))
+                sy1 = max(0, int((cy - hh) / scale_y_det))
+                sx2 = min(work_w, int((cx + hw) / scale_x_det))
+                sy2 = min(work_h, int((cy + hh) / scale_y_det))
+
+                # Reject wide dim brown body/wing feather boxes (large comb_px >= 2000 with weak raw un-boosted redness)
+                if comb_px >= 2000 and sx2 > sx1 and sy2 > sy1:
+                    raw_red_box = redness[sy1:sy2, sx1:sx2]
+                    if float(np.percentile(raw_red_box, 90)) < 46.0 or float(np.max(raw_red_box)) < 48.0:
+                        continue
+
                 # Reject hyper-saturated synthetic red/orange plastic objects (e.g. red cage drinker cups)
                 # inside the snapped comb box while preserving biological hen combs.
-                if conf < 0.35:
-                    sx1 = max(0, int((cx - hw) / scale_x_det))
-                    sy1 = max(0, int((cy - hh) / scale_y_det))
-                    sx2 = min(work_w, int((cx + hw) / scale_x_det))
-                    sy2 = min(work_h, int((cy + hh) / scale_y_det))
-                    if sx2 > sx1 and sy2 > sy1:
-                        s_bh = h_ch[sy1:sy2, sx1:sx2]
-                        s_bs = s_ch[sy1:sy2, sx1:sx2]
-                        s_bv = v_ch[sy1:sy2, sx1:sx2]
-                        s_rm = ((s_bh <= 13) | (s_bh >= 162)) & (s_bs >= 36) & (s_bv >= 24)
-                        if np.any(s_rm):
-                            fg_s_vals = s_bs[s_rm]
-                            fg_med_s = float(np.median(fg_s_vals))
-                            fg_s180_frac = float(np.mean(fg_s_vals >= 180.0))
-                            fg_med_gb = float(np.median(g_ch[sy1:sy2, sx1:sx2][s_rm] - b_ch[sy1:sy2, sx1:sx2][s_rm]))
-                            if fg_med_s >= 175.0 and fg_s180_frac >= 0.45 and fg_med_gb >= 16.0:
-                                continue
+                if conf < 0.35 and sx2 > sx1 and sy2 > sy1:
+                    s_bh = h_ch[sy1:sy2, sx1:sx2]
+                    s_bs = s_ch[sy1:sy2, sx1:sx2]
+                    s_bv = v_ch[sy1:sy2, sx1:sx2]
+                    s_rm = ((s_bh <= 13) | (s_bh >= 162)) & (s_bs >= 36) & (s_bv >= 24)
+                    if np.any(s_rm):
+                        fg_s_vals = s_bs[s_rm]
+                        fg_med_s = float(np.median(fg_s_vals))
+                        fg_s180_frac = float(np.mean(fg_s_vals >= 180.0))
+                        fg_med_gb = float(np.median(g_ch[sy1:sy2, sx1:sx2][s_rm] - b_ch[sy1:sy2, sx1:sx2][s_rm]))
+                        if fg_med_s >= 175.0 and fg_s180_frac >= 0.45 and fg_med_gb >= 16.0:
+                            continue
 
                 candidates.append({
                     "box": [cx - hw, cy - hh, cx + hw, cy + hh],
@@ -339,7 +347,7 @@ def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, tar
                 tcx, tcy = top["center"]
                 dx = abs(cx - tcx)
                 dy = cy - tcy
-                if dx <= 12.0 and 6.0 <= dy <= 16.0 and d.get("comb_px", 0) < 2:
+                if dx <= 16.0 and 12.0 <= dy <= 42.0 and d.get("conf", 0.0) < 0.22 and d.get("comb_px", 0) < 600:
                     is_body = True
                     break
             if not is_body:

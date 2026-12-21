@@ -170,8 +170,8 @@ async def api_version():
     return {
         "status": "healthy",
         "version": settings.APP_VERSION,
-        "build": "egg_tray_wall_filter_v14",
-        "deploy_time": "2026-12-21T20:38:00+05:30",
+        "build": "comb_body_tracking_v15",
+        "deploy_time": "2026-12-21T22:18:00+05:30",
     }
 
 

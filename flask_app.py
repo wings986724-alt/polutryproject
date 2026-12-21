@@ -646,12 +646,17 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                     pt_map.append(("pan", 0))
                 for hid in active_ids:
                     cx, cy = hens[hid]["center"]
+                    bw_box = hens[hid]["box"][2] - hens[hid]["box"][0]
                     bh = hens[hid]["box"][3] - hens[hid]["box"][1]
                     pts_in.append([[cx, cy]])
                     pt_map.append(("hen", hid))
                     pts_in.append([[cx, cy - bh * 0.18]])
                     pt_map.append(("hen", hid))
                     pts_in.append([[cx, cy + bh * 0.15]])
+                    pt_map.append(("hen", hid))
+                    pts_in.append([[cx - bw_box * 0.16, cy]])
+                    pt_map.append(("hen", hid))
+                    pts_in.append([[cx + bw_box * 0.16, cy]])
                     pt_map.append(("hen", hid))
                 for tid in tent_ids:
                     tcx, tcy = tentative_hens[tid]["center"]
@@ -818,7 +823,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                         dx = abs(dcx - hx)
                         dy = abs(dcy - hy)
                         same_large_comb = (max_px >= 2500 and dx <= 95.0 and dy <= 68.0) or (max_px >= 1200 and dx <= 65.0 and dy <= 55.0)
-                        if is_ov or same_large_comb or dist <= 65.0 or (dist <= 85.0 and iou >= 0.08):
+                        if is_ov or same_large_comb or dist <= 76.0 or (dist <= 92.0 and (iou >= 0.05 or max_px >= 900)):
                             cost = (1.0 - iou) * 0.4 + (dist / 95.0) * 0.6
                             cands.append((cost, d_idx, hid))
 
@@ -1029,10 +1034,10 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                     del hens[hid]
 
             # 5. Visible hens: adaptive frame-age persistence (never disappears early if AI runs every 20 frames on battery)
-            stale_limit = max(20, min(40, ai_update_gap + 14))
+            stale_limit = max(22, min(42, ai_update_gap + 16))
             candidate_hens = [
                 hid for hid, h in hens.items()
-                if (h["lost"] <= 2 or (h.get("hits", 0) >= 2 and h["lost"] <= 4)) and
+                if (h["lost"] <= 2 or (h.get("hits", 0) >= 2 and h["lost"] <= 5)) and
                    (f_idx - h.get("last_seen_fidx", f_idx)) <= stale_limit and
                    (4 <= h["center"][0] <= OUT_W - 4 and 4 <= h["center"][1] <= OUT_H - 4)
             ]

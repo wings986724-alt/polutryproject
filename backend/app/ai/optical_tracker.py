@@ -106,12 +106,17 @@ class OpticalHenTracker:
                     pt_map.append(("pan", 0))
                 for hid in active_ids:
                     cx, cy = self.hens[hid]["center"]
+                    bw_box = self.hens[hid]["box"][2] - self.hens[hid]["box"][0]
                     bh = self.hens[hid]["box"][3] - self.hens[hid]["box"][1]
                     pts_in.append([[cx, cy]])
                     pt_map.append(("hen", hid))
                     pts_in.append([[cx, cy - bh * 0.18]])
                     pt_map.append(("hen", hid))
                     pts_in.append([[cx, cy + bh * 0.15]])
+                    pt_map.append(("hen", hid))
+                    pts_in.append([[cx - bw_box * 0.16, cy]])
+                    pt_map.append(("hen", hid))
+                    pts_in.append([[cx + bw_box * 0.16, cy]])
                     pt_map.append(("hen", hid))
                 for tid in tent_ids:
                     tcx, tcy = self.tentative_hens[tid]["center"]
@@ -253,7 +258,7 @@ class OpticalHenTracker:
                         dx = abs(dcx - hx)
                         dy = abs(dcy - hy)
                         same_large_comb = (max_px >= 2500 and dx <= 95.0 and dy <= 68.0) or (max_px >= 1200 and dx <= 65.0 and dy <= 55.0)
-                        if is_ov or same_large_comb or dist <= 65.0 or (dist <= 85.0 and iou >= 0.08):
+                        if is_ov or same_large_comb or dist <= 76.0 or (dist <= 92.0 and (iou >= 0.05 or max_px >= 900)):
                             cost = (1.0 - iou) * 0.4 + (dist / 95.0) * 0.6
                             cands.append((cost, d_idx, hid))
 
@@ -445,7 +450,7 @@ class OpticalHenTracker:
             # 4. Spatial deduplication before rendering
             candidate_hens = [
                 hid for hid, h in self.hens.items()
-                if (h["lost"] <= 2 or (h.get("hits", 0) >= 2 and h["lost"] <= 4))
+                if (h["lost"] <= 2 or (h.get("hits", 0) >= 2 and h["lost"] <= 5))
                 and (4 <= h["center"][0] <= fw - 4 and 4 <= h["center"][1] <= fh - 4)
             ]
             candidate_hens.sort(key=lambda hid: (self.hens[hid]["lost"], -self.hens[hid].get("hits", 0), self.hens[hid]["center"][1]))
