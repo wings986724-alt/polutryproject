@@ -111,6 +111,8 @@ class OpticalHenTracker:
                     pt_map.append(("hen", hid))
                     pts_in.append([[cx, cy - bh * 0.18]])
                     pt_map.append(("hen", hid))
+                    pts_in.append([[cx, cy + bh * 0.15]])
+                    pt_map.append(("hen", hid))
                 for tid in tent_ids:
                     tcx, tcy = self.tentative_hens[tid]["center"]
                     pts_in.append([[tcx, tcy]])
@@ -150,7 +152,7 @@ class OpticalHenTracker:
                         if shifts:
                             mdx = float(np.median([s[0] for s in shifts]))
                             mdy = float(np.median([s[1] for s in shifts]))
-                            if pan_mag >= 2.0 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(6.5, pan_mag * 0.65):
+                            if pan_mag >= 0.8 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(4.5, pan_mag * 0.65):
                                 mdx, mdy = cam_dx, cam_dy
                         elif abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1:
                             mdx, mdy = cam_dx, cam_dy
@@ -166,7 +168,7 @@ class OpticalHenTracker:
                     for tid, shifts in tent_shifts.items():
                         if shifts:
                             mdx, mdy = shifts[0]
-                            if pan_mag >= 2.0 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(6.5, pan_mag * 0.65):
+                            if pan_mag >= 0.8 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(4.5, pan_mag * 0.65):
                                 mdx, mdy = cam_dx, cam_dy
                         elif abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1:
                             mdx, mdy = cam_dx, cam_dy
@@ -180,6 +182,15 @@ class OpticalHenTracker:
                         )
 
                     if abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1:
+                        # Keep temporarily occluded hens (lost > 7) moving with camera pan instead of freezing behind
+                        for hid, h_info in self.hens.items():
+                            if hid not in hen_shifts:
+                                hb = h_info["box"]
+                                h_info["box"] = [hb[0] + cam_dx, hb[1] + cam_dy, hb[2] + cam_dx, hb[3] + cam_dy]
+                                h_info["center"] = (
+                                    (h_info["box"][0] + h_info["box"][2]) / 2.0,
+                                    (h_info["box"][1] + h_info["box"][3]) / 2.0,
+                                )
                         for r_info in self.retired_hens.values():
                             rcx, rcy = r_info["center"]
                             r_info["center"] = (rcx + cam_dx, rcy + cam_dy)
@@ -295,6 +306,7 @@ class OpticalHenTracker:
                         continue
 
                     matched_existing = None
+                    best_unmatched_dist = 1e9
                     for hid, h in self.hens.items():
                         if h["lost"] <= 35:
                             max_px = max(int(h.get("comb_px", 0)), int(d.get("comb_px", 0)))
@@ -304,8 +316,15 @@ class OpticalHenTracker:
                             if check_comb_overlap(d["box"], h["box"], d["center"], h["center"]) or same_lobe or math.hypot(dx, dy) < 16.0:
                                 matched_existing = hid
                                 break
+                            if hid not in used_hens:
+                                d_lost = math.hypot(dx, dy)
+                                reattach_lim = 105.0 if h["lost"] >= 2 else 78.0
+                                if d_lost <= reattach_lim and d_lost < best_unmatched_dist:
+                                    best_unmatched_dist = d_lost
+                                    matched_existing = hid
 
                     if matched_existing is not None:
+                        used_hens.add(matched_existing)
                         self.hens[matched_existing]["box"] = list(d["box"])
                         self.hens[matched_existing]["center"] = tuple(d["center"])
                         self.hens[matched_existing]["lost"] = 0
@@ -329,7 +348,7 @@ class OpticalHenTracker:
 
                     def _allocate_or_reclaim_id():
                         reclaimed_hid = None
-                        best_ret_dist = 95.0
+                        best_ret_dist = 115.0
                         for r_hid, r_info in list(self.retired_hens.items()):
                             if r_hid in self.hens:
                                 continue
@@ -405,7 +424,7 @@ class OpticalHenTracker:
 
             # 3. Clean retirement with Re-ID memory
             for r_hid in list(self.retired_hens.keys()):
-                if (f_idx - self.retired_hens[r_hid]["retired_at"]) > 150:
+                if (f_idx - self.retired_hens[r_hid]["retired_at"]) > 210:
                     del self.retired_hens[r_hid]
 
             for hid in list(self.hens.keys()):
@@ -426,7 +445,7 @@ class OpticalHenTracker:
             # 4. Spatial deduplication before rendering
             candidate_hens = [
                 hid for hid, h in self.hens.items()
-                if (h["lost"] <= 2 or (h.get("hits", 0) >= 2 and h["lost"] <= 3))
+                if (h["lost"] <= 2 or (h.get("hits", 0) >= 2 and h["lost"] <= 4))
                 and (4 <= h["center"][0] <= fw - 4 and 4 <= h["center"][1] <= fh - 4)
             ]
             candidate_hens.sort(key=lambda hid: (self.hens[hid]["lost"], -self.hens[hid].get("hits", 0), self.hens[hid]["center"][1]))

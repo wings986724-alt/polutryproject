@@ -170,8 +170,8 @@ async def api_version():
     return {
         "status": "healthy",
         "version": settings.APP_VERSION,
-        "build": "comb_plastic_filter_v12",
-        "deploy_time": "2026-12-21T15:10:00+05:30",
+        "build": "tracking_rebox_fix_v13",
+        "deploy_time": "2026-12-21T16:15:00+05:30",
     }
 
 
