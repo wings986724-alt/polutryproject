@@ -207,7 +207,7 @@ def filter_and_validate_side_boxes(
 
     c_boxes = boxes[mask]
     c_confs = confs[mask]
-    c_boxes, c_confs = nms_boxes(c_boxes, c_confs, iou_thresh=0.28)
+    c_boxes, c_confs = nms_boxes(c_boxes, c_confs, iou_thresh=0.42)
     c_widths = c_boxes[:, 2] - c_boxes[:, 0]
     c_heights = c_boxes[:, 3] - c_boxes[:, 1]
 
@@ -269,7 +269,7 @@ def filter_and_validate_side_boxes(
 
         box_h = float(np.median(col_boxes[:, 3] - col_boxes[:, 1]))
 
-        # Remove duplicate vertical detections on the same tray (by center proximity OR vertical overlap ratio)
+        # Remove duplicate vertical detections on the same tray using LOCAL box height (preserves shorter perspective bottom trays)
         dedup_b, dedup_c = [], []
         for b, c in zip(col_boxes, col_confs):
             yc = (b[1] + b[3]) / 2
@@ -278,9 +278,10 @@ def filter_and_validate_side_boxes(
                 prev_b = dedup_b[-1]
                 prev_yc = (prev_b[1] + prev_b[3]) / 2
                 prev_h = max(1.0, float(prev_b[3] - prev_b[1]))
+                local_h = min(cur_h, prev_h)
                 inter_y = max(0.0, min(float(b[3]), float(prev_b[3])) - max(float(b[1]), float(prev_b[1])))
-                v_overlap = inter_y / min(cur_h, prev_h)
-                if abs(yc - prev_yc) < (box_h * 0.62) or v_overlap > 0.38:
+                v_overlap = inter_y / local_h
+                if abs(yc - prev_yc) < (max(local_h, box_h * 0.72) * 0.55) or v_overlap > 0.45:
                     if c > dedup_c[-1]:
                         dedup_b[-1] = b
                         dedup_c[-1] = c
@@ -611,7 +612,7 @@ def detect_side_view_with_adaptive_thresholds(
     visual_ref = raw_img if raw_img is not None else side_img
 
     for sz, conf in [(640, 0.12), (800, 0.12), (640, 0.18)]:
-        res = model(side_img, conf=conf, iou=0.45, imgsz=sz, verbose=False)[0]
+        res = model(side_img, conf=conf, iou=0.55, imgsz=sz, verbose=False)[0]
         raw_boxes = res.boxes.xyxy.cpu().numpy()
         raw_confs = res.boxes.conf.cpu().numpy()
 
