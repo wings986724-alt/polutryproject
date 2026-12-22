@@ -32,6 +32,27 @@ def get_egg_tray_model() -> Optional[YOLO]:
     """Loads and caches the dedicated egg tray YOLO model."""
     global _egg_tray_model
     if _egg_tray_model is None:
+        is_cloud = bool(
+            os.environ.get("RENDER") == "true"
+            or os.environ.get("RAILWAY_ENVIRONMENT")
+            or os.environ.get("RAILWAY_SERVICE_NAME")
+            or os.environ.get("PORT")
+        )
+        if is_cloud:
+            try:
+                import torch
+                torch.set_num_threads(1)
+                if hasattr(torch, "set_num_interop_threads"):
+                    try:
+                        torch.set_num_interop_threads(1)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            try:
+                cv2.setNumThreads(1)
+            except Exception:
+                pass
         candidate_paths = [
             MODEL_PATH,
             os.path.join(os.path.dirname(__file__), "models", "egg_tray_best.pt"),

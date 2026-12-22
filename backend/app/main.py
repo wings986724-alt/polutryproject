@@ -170,8 +170,8 @@ async def api_version():
     return {
         "status": "healthy",
         "version": settings.APP_VERSION,
-        "build": "egg_merged_tray_split_v16",
-        "deploy_time": "2026-12-22T15:08:00+05:30",
+        "build": "egg_merged_tray_split_v17",
+        "deploy_time": "2026-12-22T15:15:00+05:30",
     }
 
 

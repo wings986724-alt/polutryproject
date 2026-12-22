@@ -596,8 +596,9 @@ async def analyze_dual_egg_images(
         )
 
     try:
+        from starlette.concurrency import run_in_threadpool
         from app.ai.egg_tray_service import analyze_dual_egg_trays
-        analysis = analyze_dual_egg_trays(top_image_bytes, side_image_bytes)
+        analysis = await run_in_threadpool(analyze_dual_egg_trays, top_image_bytes, side_image_bytes)
         sess = record_egg_count_session(
             tray_count=analysis.get("tray_count", 0),
             egg_count=analysis.get("egg_count", 0),
