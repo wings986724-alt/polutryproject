@@ -474,10 +474,10 @@ def filter_top_view_trays(
     final_boxes = c_boxes[size_mask]
     final_confs = c_confs[size_mask]
 
-    # 3. Apply NMS (IoU <= 0.30) to eliminate overlapping split boxes
-    nms_b, nms_c = nms_boxes(final_boxes, final_confs, iou_thresh=0.30)
+    # 3. Apply NMS (IoU <= 0.34 preserves legitimate touching adjacent stacks while eliminating split overlaps)
+    nms_b, nms_c = nms_boxes(final_boxes, final_confs, iou_thresh=0.34)
 
-    # Remove overlapping / shifted duplicate detections on the same stack (containment > 48% or center-proximity < 45% width/height)
+    # Remove overlapping / shifted duplicate detections on the same stack (containment > 52% or center-proximity < 45% width/height)
     if len(nms_b) > 1:
         order = np.argsort(-nms_c)
         keep_ord = []
@@ -497,13 +497,41 @@ def filter_top_view_trays(
                 ix2 = min(float(bi[2]), float(bk[2]))
                 iy2 = min(float(bi[3]), float(bk[3]))
                 inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-                if (inter / min(ai, ak)) > 0.48 or (abs(cxi - cxk) < min(wi, wk) * 0.45 and abs(cyi - cyk) < min(hi, hk) * 0.45):
+                if (inter / min(ai, ak)) > 0.52 or (abs(cxi - cxk) < min(wi, wk) * 0.45 and abs(cyi - cyk) < min(hi, hk) * 0.45):
                     dup = True
                     break
             if not dup:
                 keep_ord.append(idx_i)
         nms_b = nms_b[keep_ord]
         nms_c = nms_c[keep_ord]
+
+    # Split rare horizontally/vertically merged double-tray boxes when YOLO only returned 1 giant un-split box
+    if len(nms_b) >= 4:
+        med_w_single = float(np.median(nms_b[:, 2] - nms_b[:, 0]))
+        med_h_single = float(np.median(nms_b[:, 3] - nms_b[:, 1]))
+        med_ar_single = float(np.median((nms_b[:, 2] - nms_b[:, 0]) / np.maximum(1.0, nms_b[:, 3] - nms_b[:, 1])))
+        split_b, split_c = [], []
+        for b, cf in zip(nms_b, nms_c):
+            bw = float(b[2] - b[0])
+            bh = float(b[3] - b[1])
+            b_ar = bw / max(1.0, bh)
+            if bw >= med_w_single * 1.72 and bh >= med_h_single * 0.72 and b_ar >= max(1.48, med_ar_single * 1.45):
+                n_sub = max(2, min(4, int(round(bw / med_w_single))))
+                sub_w = bw / float(n_sub)
+                for s_i in range(n_sub):
+                    split_b.append(np.array([b[0] + s_i * sub_w, b[1], b[0] + (s_i + 1) * sub_w, b[3]], dtype=b.dtype))
+                    split_c.append(cf)
+            elif bh >= med_h_single * 1.72 and bw >= med_w_single * 0.72 and b_ar <= min(0.65, med_ar_single / 1.45):
+                n_sub = max(2, min(4, int(round(bh / med_h_single))))
+                sub_h = bh / float(n_sub)
+                for s_i in range(n_sub):
+                    split_b.append(np.array([b[0], b[1] + s_i * sub_h, b[2], b[1] + (s_i + 1) * sub_h], dtype=b.dtype))
+                    split_c.append(cf)
+            else:
+                split_b.append(b)
+                split_c.append(cf)
+        nms_b = np.array(split_b)
+        nms_c = np.array(split_c)
 
     # 4. Reject isolated roof/wall background anomalies detached from a contiguous tray grid
     if len(nms_b) >= 4:
@@ -639,8 +667,8 @@ def analyze_dual_egg_trays(img1_bytes: bytes, img2_bytes: bytes) -> Dict[str, An
             side_img = img2
             side_img_raw = img2_raw
 
-    # 1. Top View Detection (High-res 960px on CLAHE image so shadowed top-row trays are never missed)
-    top_res = model(top_img, conf=0.30, iou=0.25, imgsz=960, verbose=False)[0]
+    # 1. Top View Detection (High-res 960px on CLAHE image; iou=0.45 prevents merged edge boxes from suppressing adjacent trays)
+    top_res = model(top_img, conf=0.30, iou=0.45, imgsz=960, verbose=False)[0]
     raw_top_boxes = top_res.boxes.xyxy.cpu().numpy()
     raw_top_confs = top_res.boxes.conf.cpu().numpy()
 
