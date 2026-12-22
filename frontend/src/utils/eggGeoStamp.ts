@@ -14,6 +14,7 @@ export interface EggGeoLocationInfo {
   placeTitle: string;
   address: string;
   village?: string;
+  landmark?: string;
   district?: string;
   state?: string;
   postcode?: string;
@@ -39,12 +40,14 @@ export interface StampedImageResult {
 }
 
 /**
- * Reverse-geocode lat/lng via backend GIS endpoint with BigDataCloud fallback.
+ * Reverse-geocode lat/lng via backend GIS endpoint (Nominatim + Photon landmark/village enrichment)
+ * with Photon + BigDataCloud client fallbacks.
  */
 export async function reverseGeocodePlace(lat: number, lng: number): Promise<{
   placeTitle: string;
   address: string;
   village: string;
+  landmark: string;
   district: string;
   state: string;
   postcode: string;
@@ -53,12 +56,13 @@ export async function reverseGeocodePlace(lat: number, lng: number): Promise<{
   try {
     const apiBase = getApiBaseUrl();
     const res = await fetch(`${apiBase}/api/gis/reverse-geocode?lat=${lat}&lng=${lng}`, {
-      signal: AbortSignal.timeout(5500),
+      signal: AbortSignal.timeout(8500),
     });
     if (res.ok) {
       const data = await res.json();
       if (data && data.address) {
         const village = data.village || '';
+        const landmark = data.landmark || '';
         const district = data.district || '';
         const state = data.state || '';
         const placeTitle =
@@ -67,6 +71,7 @@ export async function reverseGeocodePlace(lat: number, lng: number): Promise<{
           placeTitle,
           address: data.address,
           village,
+          landmark,
           district,
           state,
           postcode: data.postcode || '',
@@ -81,7 +86,7 @@ export async function reverseGeocodePlace(lat: number, lng: number): Promise<{
   try {
     const bdcRes = await fetch(
       `https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=${lat}&longitude=${lng}&localityLanguage=en`,
-      { signal: AbortSignal.timeout(4000) }
+      { signal: AbortSignal.timeout(4500) }
     );
     if (bdcRes.ok) {
       const bdc = await bdcRes.json();
@@ -90,7 +95,7 @@ export async function reverseGeocodePlace(lat: number, lng: number): Promise<{
       let district = '';
       const admin = bdc.localityInfo?.administrative || [];
       for (const a of admin) {
-        if (a.name && (a.name.toLowerCase().includes('district') || a.adminLevel === 3)) {
+        if (a.name && (a.name.toLowerCase().includes('district') || a.adminLevel === 5 || a.adminLevel === 3)) {
           district = a.name;
           break;
         }
@@ -113,6 +118,7 @@ export async function reverseGeocodePlace(lat: number, lng: number): Promise<{
         placeTitle: placeTitle || 'Field Location',
         address: address || `${lat.toFixed(5)}, ${lng.toFixed(5)}`,
         village,
+        landmark: '',
         district,
         state,
         postcode: bdc.postcode || '',
@@ -130,6 +136,7 @@ export async function reverseGeocodePlace(lat: number, lng: number): Promise<{
     placeTitle: coord,
     address: coord,
     village: '',
+    landmark: '',
     district: '',
     state: '',
     postcode: '',
@@ -286,17 +293,21 @@ function drawWhiteSpaceFooter(
   ctx.fillText(titleLines[0] || placeName, leftX + pinSize + Math.round(10 * scale), curY);
   curY += Math.round(titleFontSize * 1.38);
 
-  // Full Address (up to 2 crisp wrapped lines)
-  const addrFontSize = Math.max(13, Math.round(16 * scale));
+  // Full Address & Landmark (up to 3 crisp wrapped lines)
+  const addrFontSize = Math.max(13, Math.round(15 * scale));
   ctx.font = `500 ${addrFontSize}px ${fontSans}`;
   ctx.fillStyle = '#334155';
-  const fullAddr = meta.location.address && meta.location.address !== placeName
+  const baseAddr = meta.location.address && meta.location.address !== placeName
     ? meta.location.address
     : placeName;
-  const addrLines = wrapTextLines(ctx, fullAddr, leftMaxWidth, 2);
+  const fullAddr =
+    meta.location.landmark && !baseAddr.toLowerCase().includes(meta.location.landmark.toLowerCase())
+      ? `${meta.location.landmark}, ${baseAddr}`
+      : baseAddr;
+  const addrLines = wrapTextLines(ctx, fullAddr, leftMaxWidth, 3);
   for (const line of addrLines) {
     ctx.fillText(line, leftX, curY);
-    curY += Math.round(addrFontSize * 1.32);
+    curY += Math.round(addrFontSize * 1.26);
   }
 
   // GPS Coordinates Line
@@ -383,7 +394,7 @@ export async function stampWhiteGeoFooter(
   const targetW = Math.max(1100, origW);
   const scaleRatio = targetW / origW;
   const drawH = Math.round(origH * scaleRatio);
-  const footerH = Math.max(165, Math.round(targetW * 0.165));
+  const footerH = Math.max(182, Math.round(targetW * 0.175));
 
   const canvas = document.createElement('canvas');
   canvas.width = targetW;
@@ -433,7 +444,7 @@ export async function combineAndStampDualImages(
   const finalPanelH = Math.round(panelH * fitScale);
   const finalTopW = Math.round(topW * fitScale);
   const finalSideW = totalW - finalTopW - gap;
-  const footerH = Math.max(175, Math.round(totalW * 0.155));
+  const footerH = Math.max(188, Math.round(totalW * 0.165));
 
   const canvas = document.createElement('canvas');
   canvas.width = totalW;

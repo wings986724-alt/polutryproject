@@ -80,96 +80,196 @@ async def get_locations(
     }
 
 
-import urllib.request
+import concurrent.futures
 import json
+import math
+import urllib.request
+from starlette.concurrency import run_in_threadpool
 
 _GEOCODE_CACHE: dict = {}
 
-@router.get("/reverse-geocode")
-async def reverse_geocode(lat: float = Query(...), lng: float = Query(...)):
-    """
-    Reverse-geocodes lat/lng into human-readable exact village/suburb, district, state, and pincode.
-    Uses OpenStreetMap Nominatim with proper User-Agent header, with BigDataCloud and coordinate fallback.
-    """
-    cache_key = (round(lat, 4), round(lng, 4))
-    if cache_key in _GEOCODE_CACHE:
-        cached = dict(_GEOCODE_CACHE[cache_key])
-        cached["lat"] = lat
-        cached["lng"] = lng
-        return cached
+_LANDMARK_KEYS = {
+    "amenity", "healthcare", "shop", "building", "tourism", "historic",
+    "leisure", "place_of_worship", "office", "craft", "railway", "aeroway",
+}
 
-    # 1. Try Nominatim with compliant User-Agent
+
+def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = math.radians(lat2 - lat1), math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
+
+
+def _fetch_nominatim(lat: float, lng: float) -> dict:
+    url = f"https://nominatim.openstreetmap.org/reverse?format=json&lat={lat}&lon={lng}&zoom=18&addressdetails=1"
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "GioTag-Poultry-Evidence/1.0 (contact@giotag.gov)",
+        "Accept-Language": "en",
+    })
+    with urllib.request.urlopen(req, timeout=5) as response:
+        if response.status == 200:
+            return json.loads(response.read().decode("utf-8"))
+    return {}
+
+
+def _fetch_photon(lat: float, lng: float) -> list:
+    url = f"https://photon.komoot.io/reverse?lat={lat}&lon={lng}&limit=8"
+    req = urllib.request.Request(url, headers={"User-Agent": "GioTag-Poultry/1.0"})
+    with urllib.request.urlopen(req, timeout=5) as response:
+        if response.status == 200:
+            data = json.loads(response.read().decode("utf-8"))
+            feats = []
+            for feat in data.get("features", []):
+                coords = feat.get("geometry", {}).get("coordinates") or []
+                props = feat.get("properties") or {}
+                if len(coords) >= 2:
+                    dist = _haversine_m(lat, lng, float(coords[1]), float(coords[0]))
+                else:
+                    dist = 9999.0
+                feats.append((dist, props))
+            feats.sort(key=lambda x: x[0])
+            return feats
+    return []
+
+
+def _format_district_label(name: str) -> str:
+    clean = (name or "").strip()
+    if not clean:
+        return ""
+    return clean if "district" in clean.lower() else f"{clean} District"
+
+
+def _reverse_geocode_sync(lat: float, lng: float) -> dict:
+    nom_data, photon_feats = {}, []
     try:
-        url = f"https://nominatim.openstreetmap.org/reverse?format=json&lat={lat}&lon={lng}&zoom=18&addressdetails=1"
-        req = urllib.request.Request(url, headers={
-            "User-Agent": "GioTag-Poultry-Evidence/1.0 (contact@giotag.gov)",
-            "Accept-Language": "en"
-        })
-        with urllib.request.urlopen(req, timeout=5) as response:
-            if response.status == 200:
-                data = json.loads(response.read().decode("utf-8"))
-                addr = data.get("address", {})
-                if addr:
-                    village = (
-                        addr.get("village") or 
-                        addr.get("suburb") or 
-                        addr.get("hamlet") or 
-                        addr.get("neighbourhood") or 
-                        addr.get("residential") or 
-                        addr.get("town") or 
-                        ""
-                    )
-                    town_city = addr.get("town") or addr.get("city") or addr.get("municipality") or ""
-                    district = (
-                        addr.get("county") or 
-                        addr.get("state_district") or 
-                        addr.get("district") or 
-                        town_city or 
-                        ""
-                    )
-                    state = addr.get("state") or ""
-                    postcode = addr.get("postcode") or ""
-                    country = addr.get("country") or "India"
-
-                    parts = []
-                    landmark = addr.get("amenity") or addr.get("building") or addr.get("shop")
-                    if landmark:
-                        parts.append(landmark)
-                    road = addr.get("road") or addr.get("pedestrian")
-                    if road:
-                        parts.append(road)
-                    if village:
-                        parts.append(village)
-                    if town_city and town_city != village:
-                        parts.append(town_city)
-                    if district and district != town_city and district != village:
-                        parts.append(district if "district" in district.lower() else f"{district} District")
-                    if state and postcode:
-                        parts.append(f"{state} - {postcode}")
-                    elif state:
-                        parts.append(state)
-                    elif postcode:
-                        parts.append(postcode)
-                    if country:
-                        parts.append(country)
-                    
-                    full_address = ", ".join([p for p in parts if p]) or data.get("display_name", "")
-                    result = {
-                        "address": full_address,
-                        "village": village or town_city or "Local Area",
-                        "district": district or town_city or "District",
-                        "state": state or "State",
-                        "postcode": postcode,
-                        "country": country,
-                        "lat": lat,
-                        "lng": lng
-                    }
-                    if len(_GEOCODE_CACHE) > 500:
-                        _GEOCODE_CACHE.clear()
-                    _GEOCODE_CACHE[cache_key] = dict(result)
-                    return result
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f_nom = pool.submit(_fetch_nominatim, lat, lng)
+            f_pho = pool.submit(_fetch_photon, lat, lng)
+            try:
+                nom_data = f_nom.result(timeout=6) or {}
+            except Exception:
+                nom_data = {}
+            try:
+                photon_feats = f_pho.result(timeout=6) or []
+            except Exception:
+                photon_feats = []
     except Exception:
         pass
+
+    addr = nom_data.get("address", {}) if isinstance(nom_data, dict) else {}
+
+    pho_landmark = ""
+    pho_road = ""
+    pho_village = ""
+    pho_hamlet = ""
+    pho_postcode = ""
+    pho_state = ""
+
+    for dist_m, props in photon_feats:
+        key = (props.get("osm_key") or "").lower()
+        val = (props.get("osm_value") or "").lower()
+        name = (props.get("name") or "").strip()
+        if not pho_state and props.get("state"):
+            pho_state = props["state"].strip()
+        if not pho_postcode and props.get("postcode"):
+            pho_postcode = str(props["postcode"]).strip()
+        if not pho_road and props.get("street") and dist_m <= 800:
+            pho_road = str(props["street"]).strip()
+        if not pho_road and key == "highway" and name and dist_m <= 450:
+            pho_road = name
+        if not pho_hamlet and props.get("district") and dist_m <= 1000:
+            pho_hamlet = str(props["district"]).strip()
+        if not pho_hamlet and key == "place" and val in {"hamlet", "neighbourhood", "suburb"} and name and dist_m <= 1000:
+            pho_hamlet = name
+        if not pho_village and props.get("city") and dist_m <= 500:
+            pho_village = str(props["city"]).strip()
+        if not pho_village and key == "place" and val in {"village", "town"} and name and dist_m <= 1500:
+            pho_village = name
+        if not pho_landmark and key in _LANDMARK_KEYS and name and dist_m <= 1200:
+            pho_landmark = f"Near {name}"
+
+    if addr or photon_feats:
+        village = (
+            addr.get("village")
+            or addr.get("suburb")
+            or pho_village
+            or addr.get("hamlet")
+            or addr.get("neighbourhood")
+            or addr.get("residential")
+            or pho_hamlet
+            or addr.get("town")
+            or ""
+        )
+        hamlet = addr.get("hamlet") or pho_hamlet or ""
+        town_city = addr.get("town") or addr.get("city") or addr.get("municipality") or ""
+        taluk = addr.get("county") or ""
+        district_raw = (
+            addr.get("state_district")
+            or addr.get("district")
+            or addr.get("county")
+            or town_city
+            or ""
+        )
+        district = _format_district_label(district_raw)
+        state = addr.get("state") or pho_state or ""
+        postcode = str(addr.get("postcode") or pho_postcode or "")
+        country = addr.get("country") or "India"
+
+        nom_landmark = addr.get("amenity") or addr.get("building") or addr.get("shop") or ""
+        landmark = (f"Near {nom_landmark}" if nom_landmark else "") or pho_landmark
+        road = addr.get("road") or addr.get("pedestrian") or pho_road or ""
+        if not landmark and road:
+            landmark = road
+
+        parts = []
+        seen = set()
+
+        def _add_part(val: str):
+            v = (val or "").strip()
+            if not v:
+                return
+            k = v.lower()
+            if k not in seen:
+                seen.add(k)
+                parts.append(v)
+
+        if landmark:
+            _add_part(landmark)
+        if road and road.lower() not in (landmark or "").lower():
+            _add_part(road)
+        if hamlet and hamlet.lower() != (village or "").lower():
+            _add_part(hamlet)
+        if village:
+            _add_part(village)
+        if town_city and town_city.lower() not in seen:
+            _add_part(town_city)
+        if taluk and taluk.lower() != district_raw.lower() and taluk.lower() not in seen:
+            _add_part(taluk)
+        if district:
+            _add_part(district)
+        if state and postcode:
+            _add_part(f"{state} - {postcode}")
+        elif state:
+            _add_part(state)
+        elif postcode:
+            _add_part(postcode)
+        if country:
+            _add_part(country)
+
+        full_address = ", ".join(parts) or nom_data.get("display_name", "")
+        return {
+            "address": full_address,
+            "village": village or hamlet or town_city or "Field Area",
+            "landmark": landmark,
+            "district": district or _format_district_label(town_city) or "District",
+            "state": state or "State",
+            "postcode": postcode,
+            "country": country,
+            "lat": lat,
+            "lng": lng,
+        }
 
     # 2. Fallback: BigDataCloud
     try:
@@ -184,28 +284,28 @@ async def reverse_geocode(lat: float = Query(...), lng: float = Query(...)):
                 postcode = data.get("postcode") or ""
                 country = data.get("countryName") or "India"
 
-                # Extract district from administrative levels
                 district = ""
                 admin_levels = data.get("localityInfo", {}).get("administrative", [])
                 for adm in admin_levels:
                     name = adm.get("name", "")
-                    if "district" in name.lower() or adm.get("adminLevel") == 3:
+                    if "district" in name.lower() or adm.get("adminLevel") == 5:
                         district = name
                         break
                 if not district:
-                    district = city or locality
+                    district = _format_district_label(city or locality)
 
-                parts = [p for p in [locality, city, district if district not in [locality, city] else "", state, postcode, country] if p]
+                parts = [p for p in [locality, city if city != locality else "", district if district not in [locality, city] else "", state, postcode, country] if p]
                 full_address = ", ".join(parts)
                 return {
                     "address": full_address,
-                    "village": locality or city or "Local Area",
+                    "village": locality or city or "Field Area",
+                    "landmark": "",
                     "district": district or "District",
                     "state": state or "State",
                     "postcode": postcode,
                     "country": country,
                     "lat": lat,
-                    "lng": lng
+                    "lng": lng,
                 }
     except Exception:
         pass
@@ -217,11 +317,32 @@ async def reverse_geocode(lat: float = Query(...), lng: float = Query(...)):
     return {
         "address": coord_str,
         "village": "Rural / Field Area",
+        "landmark": "",
         "district": "Field District",
         "state": "State",
         "postcode": "",
         "country": "India",
         "lat": lat,
-        "lng": lng
+        "lng": lng,
     }
+
+
+@router.get("/reverse-geocode")
+async def reverse_geocode(lat: float = Query(...), lng: float = Query(...)):
+    """
+    Reverse-geocodes lat/lng into human-readable exact village/hamlet, landmark, district, state, and pincode.
+    Combines OpenStreetMap Nominatim administrative boundaries with Photon nearby POIs/villages.
+    """
+    cache_key = ("v2", round(lat, 4), round(lng, 4))
+    if cache_key in _GEOCODE_CACHE:
+        cached = dict(_GEOCODE_CACHE[cache_key])
+        cached["lat"] = lat
+        cached["lng"] = lng
+        return cached
+
+    result = await run_in_threadpool(_reverse_geocode_sync, lat, lng)
+    if len(_GEOCODE_CACHE) > 500:
+        _GEOCODE_CACHE.clear()
+    _GEOCODE_CACHE[cache_key] = dict(result)
+    return result
 

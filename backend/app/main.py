@@ -170,8 +170,8 @@ async def api_version():
     return {
         "status": "healthy",
         "version": settings.APP_VERSION,
-        "build": "egg_side_perspective_v18",
-        "deploy_time": "2026-12-22T15:35:00+05:30",
+        "build": "geo_village_landmark_v19",
+        "deploy_time": "2026-12-22T18:50:00+05:30",
     }
 
 
