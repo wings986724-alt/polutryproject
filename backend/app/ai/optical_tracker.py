@@ -42,6 +42,7 @@ class OpticalHenTracker:
             self.tentative_hens = {}
             self.retired_hens = {}
             self.next_hen_number = 1
+            self.next_display_id = 1
             self.next_tentative_id = 1
             self.max_total_hens = 0
             self.latest_detections = []
@@ -218,10 +219,25 @@ class OpticalHenTracker:
 
             # Instant Frame 0 seeding when tracker starts cleanly (mirrors flask_app.py Frame 0)
             if self.next_hen_number == 1 and not self.hens and fresh:
-                init_in_zone = [d for d in fresh if is_in_zone(d["center"][0], d["center"][1])]
+                init_in_zone = [
+                    d for d in fresh
+                    if is_in_zone(d["center"][0], d["center"][1])
+                    and (4 <= d["center"][0] <= fw - 4 and 4 <= d["center"][1] <= fh - 4)
+                ]
                 dedup_init = []
                 for d in init_in_zone:
-                    if not any(check_comb_overlap(d["box"], ex["box"], d["center"], ex["center"]) for ex in dedup_init):
+                    c1, b1 = d["center"], d["box"]
+                    dup = False
+                    for ex in dedup_init:
+                        c2, b2 = ex["center"], ex["box"]
+                        max_px = max(int(d.get("comb_px", 0)), int(ex.get("comb_px", 0)))
+                        dx = abs(c1[0] - c2[0])
+                        dy = abs(c1[1] - c2[1])
+                        same_lobe = (max_px >= 2500 and dx <= 85.0 and dy <= 65.0) or (max_px >= 900 and dx <= 48.0 and dy <= 52.0)
+                        if check_comb_overlap(b1, b2, c1, c2) or same_lobe:
+                            dup = True
+                            break
+                    if not dup:
                         dedup_init.append(d)
                 if fw < fh:
                     dedup_init.sort(key=lambda d: d["center"][1])
@@ -230,6 +246,8 @@ class OpticalHenTracker:
                 for d in dedup_init:
                     hid = self.next_hen_number
                     self.next_hen_number += 1
+                    disp_id = self.next_display_id
+                    self.next_display_id += 1
                     self.hens[hid] = {
                         "box": list(d["box"]),
                         "center": tuple(d["center"]),
@@ -238,6 +256,7 @@ class OpticalHenTracker:
                         "hits": 3,
                         "comb_px": int(d.get("comb_px", 0)),
                         "conf": float(d.get("conf", 0.85)),
+                        "display_id": disp_id,
                     }
             else:
                 # Stage 1: Match candidates against active hens with adaptive comb-span matching
@@ -362,14 +381,15 @@ class OpticalHenTracker:
                                 best_ret_dist = r_dist
                                 reclaimed_hid = r_hid
                         if reclaimed_hid is not None:
+                            disp = self.retired_hens[reclaimed_hid].get("display_id")
                             del self.retired_hens[reclaimed_hid]
-                            return reclaimed_hid
+                            return reclaimed_hid, disp
                         hid_new = self.next_hen_number
                         self.next_hen_number += 1
-                        return hid_new
+                        return hid_new, None
 
                     if is_strong_comb:
-                        hid = _allocate_or_reclaim_id()
+                        hid, disp_id = _allocate_or_reclaim_id()
                         self.hens[hid] = {
                             "box": list(d["box"]),
                             "center": tuple(d["center"]),
@@ -378,6 +398,7 @@ class OpticalHenTracker:
                             "hits": 2,
                             "comb_px": det_px,
                             "conf": det_conf,
+                            "display_id": disp_id,
                         }
                         continue
 
@@ -398,7 +419,7 @@ class OpticalHenTracker:
                         t["box"] = list(d["box"])
                         t["conf"] = det_conf
                         if t["hits"] >= 2:
-                            hid = _allocate_or_reclaim_id()
+                            hid, disp_id = _allocate_or_reclaim_id()
                             self.hens[hid] = {
                                 "box": list(d["box"]),
                                 "center": tuple(d["center"]),
@@ -407,6 +428,7 @@ class OpticalHenTracker:
                                 "hits": t["hits"],
                                 "comb_px": det_px,
                                 "conf": det_conf,
+                                "display_id": disp_id,
                             }
                             del self.tentative_hens[best_tid]
                     else:
@@ -442,18 +464,27 @@ class OpticalHenTracker:
                 lost_too_long = self.hens[hid]["lost"] > 30
                 if exited_screen or lost_too_long:
                     if not exited_screen:
-                        self.retired_hens[hid] = {"center": (cx, cy), "retired_at": f_idx}
+                        self.retired_hens[hid] = {
+                            "center": (cx, cy),
+                            "retired_at": f_idx,
+                            "display_id": self.hens[hid].get("display_id"),
+                        }
                     del self.hens[hid]
-
-            self.max_total_hens = max(self.max_total_hens, self.next_hen_number - 1)
 
             # 4. Spatial deduplication before rendering
             candidate_hens = [
                 hid for hid, h in self.hens.items()
                 if (h["lost"] <= 2 or (h.get("hits", 0) >= 2 and h["lost"] <= 5))
                 and (4 <= h["center"][0] <= fw - 4 and 4 <= h["center"][1] <= fh - 4)
+                and (min(fw - 1, int(h["box"][2])) - max(0, int(h["box"][0])) >= 4)
+                and (min(fh - 1, int(h["box"][3])) - max(0, int(h["box"][1])) >= 4)
             ]
-            candidate_hens.sort(key=lambda hid: (self.hens[hid]["lost"], -self.hens[hid].get("hits", 0), self.hens[hid]["center"][1]))
+            candidate_hens.sort(key=lambda hid: (
+                0 if self.hens[hid].get("display_id") is not None else 1,
+                self.hens[hid]["lost"],
+                -self.hens[hid].get("hits", 0),
+                self.hens[hid]["center"][1],
+            ))
 
             render_hens = []
             for hid in candidate_hens:
@@ -473,7 +504,19 @@ class OpticalHenTracker:
                 if not overlap:
                     render_hens.append(hid)
 
-            render_hens.sort(key=lambda hid: hid)
+            # Assign continuous sequential display numbers 1, 2, 3...n strictly when rendered
+            new_render_hids = [hid for hid in render_hens if self.hens[hid].get("display_id") is None]
+            if new_render_hids:
+                if fw < fh:
+                    new_render_hids.sort(key=lambda hid: self.hens[hid]["center"][1])
+                else:
+                    new_render_hids.sort(key=lambda hid: self.hens[hid]["center"][0])
+                for hid in new_render_hids:
+                    self.hens[hid]["display_id"] = self.next_display_id
+                    self.next_display_id += 1
+
+            self.max_total_hens = max(self.max_total_hens, self.next_display_id - 1)
+            render_hens.sort(key=lambda hid: self.hens[hid].get("display_id") or hid)
 
             out_detections = []
             for hid in render_hens:
@@ -485,9 +528,10 @@ class OpticalHenTracker:
                 y2 = int(max(0, min(fh - 1, b[3])))
                 if x2 - x1 < 4 or y2 - y1 < 4:
                     continue
+                disp_num = int(d.get("display_id") or hid)
                 out_detections.append({
-                    "hen_number": hid,
-                    "track_id": hid,
+                    "hen_number": disp_num,
+                    "track_id": disp_num,
                     "box": [x1, y1, x2, y2],
                     "confidence": float(round(d.get("conf", 0.85), 2)),
                     "predicted": False,

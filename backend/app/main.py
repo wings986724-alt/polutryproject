@@ -170,8 +170,8 @@ async def api_version():
     return {
         "status": "healthy",
         "version": settings.APP_VERSION,
-        "build": "geo_village_landmark_v19",
-        "deploy_time": "2026-12-22T18:50:00+05:30",
+        "build": "seq_numbering_v20",
+        "deploy_time": "2026-12-24T14:15:00+05:30",
     }
 
 

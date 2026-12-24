@@ -408,6 +408,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
     tentative_hens = {}
     retired_hens = {}
     next_id = 1
+    next_display_id = 1
     next_tentative_id = 1
 
     # Load precomputed deterministic video cache if available
@@ -479,11 +480,26 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                     {'box': list(d['box']), 'center': list(d['center']), 'conf': float(d['conf']), 'comb_px': int(d.get('comb_px', 0))}
                     for d in init_dets
                 ]
-        init_in_zone = [d for d in init_dets if is_in_zone(d["center"][0], d["center"][1])]
-        # Strict anti-duplicate & anti-nested filter for initial hen seeding
+        init_in_zone = [
+            d for d in init_dets
+            if is_in_zone(d["center"][0], d["center"][1])
+            and (4 <= d["center"][0] <= OUT_W - 4 and 4 <= d["center"][1] <= OUT_H - 4)
+        ]
+        # Strict anti-duplicate & anti-nested filter for initial hen seeding (matches render_hens)
         dedup_init = []
         for d in init_in_zone:
-            if not any(check_comb_overlap(d["box"], ex["box"], d["center"], ex["center"]) for ex in dedup_init):
+            c1, b1 = d["center"], d["box"]
+            dup = False
+            for ex in dedup_init:
+                c2, b2 = ex["center"], ex["box"]
+                max_px = max(int(d.get("comb_px", 0)), int(ex.get("comb_px", 0)))
+                dx = abs(c1[0] - c2[0])
+                dy = abs(c1[1] - c2[1])
+                same_lobe = (max_px >= 2500 and dx <= 85.0 and dy <= 65.0) or (max_px >= 900 and dx <= 48.0 and dy <= 52.0)
+                if check_comb_overlap(b1, b2, c1, c2) or same_lobe:
+                    dup = True
+                    break
+            if not dup:
                 dedup_init.append(d)
 
         # STRICT SEQUENTIAL ORDERING (Left-to-Right along the cage row):
@@ -505,11 +521,12 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                 "last_seen_fidx": 0,
                 "hits": 3,
                 "comb_px": int(d.get("comb_px", 0)),
+                "display_id": None,
             }
     except Exception as e:
         print(f"[TRACKER Frame 0 Note] {e}")
 
-    local_total_count = max(0, next_id - 1)
+    local_total_count = max(0, next_display_id - 1)
     local_live_count = len(hens)
     _publish_counts(local_total_count, local_live_count, True)
     poultry_confirmed_in_video = len(hens) >= 1
@@ -933,10 +950,12 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                                 reclaimed_hid = r_hid
                         if reclaimed_hid is not None:
                             hid = reclaimed_hid
+                            reclaimed_disp = retired_hens[reclaimed_hid].get("display_id")
                             del retired_hens[reclaimed_hid]
                         else:
                             hid = next_id
                             next_id += 1
+                            reclaimed_disp = None
                         hens[hid] = {
                             "box": list(d["box"]),
                             "center": tuple(d["center"]),
@@ -944,6 +963,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                             "last_seen_fidx": f_idx,
                             "hits": 2,
                             "comb_px": det_px,
+                            "display_id": reclaimed_disp,
                         }
                         continue
 
@@ -976,10 +996,12 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                                     reclaimed_hid = r_hid
                             if reclaimed_hid is not None:
                                 hid = reclaimed_hid
+                                reclaimed_disp = retired_hens[reclaimed_hid].get("display_id")
                                 del retired_hens[reclaimed_hid]
                             else:
                                 hid = next_id
                                 next_id += 1
+                                reclaimed_disp = None
                             hens[hid] = {
                                 "box": list(d["box"]),
                                 "center": d["center"],
@@ -987,6 +1009,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                                 "last_seen_fidx": f_idx,
                                 "hits": t["hits"],
                                 "comb_px": int(d.get("comb_px", 0)),
+                                "display_id": reclaimed_disp,
                             }
                             del tentative_hens[best_tid]
                     else:
@@ -1030,7 +1053,11 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                 lost_too_long = hens[hid]["lost"] > 30
                 if exited_screen or lost_too_long:
                     if not exited_screen:
-                        retired_hens[hid] = {"center": (cx, cy), "retired_at": f_idx}
+                        retired_hens[hid] = {
+                            "center": (cx, cy),
+                            "retired_at": f_idx,
+                            "display_id": hens[hid].get("display_id"),
+                        }
                     del hens[hid]
 
             # 5. Visible hens: adaptive frame-age persistence (never disappears early if AI runs every 20 frames on battery)
@@ -1039,10 +1066,17 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                 hid for hid, h in hens.items()
                 if (h["lost"] <= 2 or (h.get("hits", 0) >= 2 and h["lost"] <= 5)) and
                    (f_idx - h.get("last_seen_fidx", f_idx)) <= stale_limit and
-                   (4 <= h["center"][0] <= OUT_W - 4 and 4 <= h["center"][1] <= OUT_H - 4)
+                   (4 <= h["center"][0] <= OUT_W - 4 and 4 <= h["center"][1] <= OUT_H - 4) and
+                   (min(OUT_W - 1, int(h["box"][2])) - max(0, int(h["box"][0])) >= 4) and
+                   (min(OUT_H - 1, int(h["box"][3])) - max(0, int(h["box"][1])) >= 4)
             ]
-            # Spatial deduplication (keep distinct upper & lower cage hens)
-            candidate_hens.sort(key=lambda hid: (hens[hid]["lost"], -hens[hid].get("hits", 0), hens[hid]["center"][1]))
+            # Spatial deduplication (keep distinct upper & lower cage hens; prefer already-numbered hens first)
+            candidate_hens.sort(key=lambda hid: (
+                0 if hens[hid].get("display_id") is not None else 1,
+                hens[hid]["lost"],
+                -hens[hid].get("hits", 0),
+                hens[hid]["center"][1],
+            ))
             render_hens = []
             for hid in candidate_hens:
                 b1 = hens[hid]["box"]
@@ -1060,15 +1094,8 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                         break
                 if not overlap:
                     render_hens.append(hid)
-            
-            # Sort for stable rendering order
-            render_hens.sort(key=lambda hid: hid)
 
-            local_live_count = len(render_hens)
-            local_total_count = max(0, next_id - 1)
-            _publish_counts(local_total_count, local_live_count, True)
-
-            # 1.00x Real-Time Wall-Clock Sync:
+            # 1.00x Real-Time Wall-Clock Sync (check BEFORE allocating new display_ids so skipped frames never mint invisible IDs):
             # Skip JPEG drawing/encoding/yielding for up to 2 catch-up frames if behind real-time,
             # while ALWAYS keeping full Optical Flow + AI tracking updated every frame (zero accuracy change).
             if not is_live:
@@ -1077,6 +1104,24 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                     skipped_renders += 1
                     continue
             skipped_renders = 0
+
+            # Assign strictly continuous 1, 2, 3...n display IDs ONLY when a comb is actually rendered on screen
+            new_render_hids = [hid for hid in render_hens if hens[hid].get("display_id") is None]
+            if new_render_hids:
+                if OUT_W < OUT_H:
+                    new_render_hids.sort(key=lambda hid: hens[hid]["center"][1])
+                else:
+                    new_render_hids.sort(key=lambda hid: hens[hid]["center"][0])
+                for hid in new_render_hids:
+                    hens[hid]["display_id"] = next_display_id
+                    next_display_id += 1
+
+            # Sort for stable rendering order by displayed sequential number
+            render_hens.sort(key=lambda hid: hens[hid].get("display_id") or hid)
+
+            local_live_count = len(render_hens)
+            local_total_count = max(0, next_display_id - 1)
+            _publish_counts(local_total_count, local_live_count, True)
 
             # ─── DRAW DETECTION ZONE (Visual boundary & exterior dimming only if cropped) ───
             if ZONE_X1 > 0 or ZONE_Y1 > 0 or ZONE_X2 < OUT_W or ZONE_Y2 < OUT_H:
@@ -1119,8 +1164,9 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                 cv2.circle(display, (cx_dot, cy_dot), 2, (0, 255, 0), -1)
                 cv2.circle(display, (cx_dot, cy_dot), 1, (255, 255, 255), -1)
 
-                # 4. Solid green badge COMB #{hid} (PERMANENT UNIQUE ID, NEVER REPEATS!)
-                lbl_text = f"COMB #{hid}"
+                # 4. Solid green badge COMB #{display_id} (PERMANENT CONTINUOUS SEQUENTIAL ID 1,2,3...n)
+                disp_num = hens[hid].get("display_id") or hid
+                lbl_text = f"COMB #{disp_num}"
                 (tw, th), _ = cv2.getTextSize(lbl_text, cv2.FONT_HERSHEY_SIMPLEX, 0.35, 1)
                 badge_y1 = max(0, y1 - th - 5)
                 badge_y2 = y1
