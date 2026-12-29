@@ -56,6 +56,51 @@ def check_comb_overlap(b1, b2, c1=None, c2=None):
 
     return False
 
+
+def _is_leg_foot_or_weak(h_box, s_box, r_box, g_box, b_box, raw_red_box, scene_gb, conf=0.55, is_rescue=False):
+    """
+    Biological carotenoid vs hemoglobin filter on raw un-boosted pixels inside the snapped box.
+    Rejects yellow/orange chicken feet, shanks, claws, beaks, rust, and pale wires while preserving
+    real crimson and warm-lit combs (e.g., tungsten sheds with elevated scene_gb).
+    """
+    if h_box.size == 0:
+        return True
+
+    rm = ((h_box <= 15) | (h_box >= 162)) & (s_box >= 30) & (raw_red_box >= 10.0)
+    if not np.any(rm):
+        return True
+
+    rr = raw_red_box[rm]
+    raw_max_r = float(np.max(rr))
+    raw_p90_r = float(np.percentile(rr, 90))
+
+    thr = max(10.0, float(np.percentile(rr, 75)))
+    core = rr >= thr
+    hs_all = h_box[rm]
+    top_h = float(np.median(hs_all[core]))
+    top_rg = float(np.median((r_box - g_box)[rm][core]))
+    top_gb = float(np.median((g_box - b_box)[rm][core]))
+    top_yr = top_gb / max(1.0, top_rg)
+    crimson_frac = float(np.mean((hs_all <= 4) | (hs_all >= 165)))
+
+    # 1. Pale / washed-out foot, toe, or wire glint with weak raw un-boosted redness
+    if raw_max_r < 29.0:
+        return True
+    if (conf < 0.35 or is_rescue) and 4.0 <= top_h <= 20.0 and raw_p90_r < 24.0:
+        return True
+
+    # 2. Yellow/orange carotenoid leg, foot, shank, or beak filter (scene white-balance aware)
+    if scene_gb < 18.0:
+        if 6.5 <= top_h <= 20.0 and (top_yr >= 0.30 or (crimson_frac <= 0.11 and top_yr >= 0.22)):
+            return True
+        if 4.5 <= top_h <= 20.0 and (conf < 0.25 or is_rescue) and (top_yr >= 0.30 or (crimson_frac <= 0.12 and top_yr >= 0.20)):
+            return True
+    else:
+        if 6.5 <= top_h <= 20.0 and (top_gb - scene_gb) >= 3.0:
+            return True
+
+    return False
+
 def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, target_h=None, allow_rescue_fallback=False):
     """
     Universal comb detection function:
@@ -171,6 +216,7 @@ def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, tar
         h_ch, s_ch, v_ch = cv2.split(hsv)
         b_ch, g_ch, r_ch = cv2.split(work_img.astype(np.float32))
         redness = r_ch - np.maximum(g_ch, b_ch)
+        scene_gb = float(np.mean(g_ch - b_ch))
         # Illumination gain boosts dim poultry sheds smoothly without changing bright/normal footage
         illum_gain = min(1.55, max(1.0, 115.0 / max(45.0, float(np.mean(v_ch)))))
         norm_redness = redness * illum_gain if illum_gain > 1.02 else redness
@@ -287,6 +333,20 @@ def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, tar
                 if comb_px >= 2000 and sx2 > sx1 and sy2 > sy1:
                     raw_red_box = redness[sy1:sy2, sx1:sx2]
                     if float(np.percentile(raw_red_box, 90)) < 46.0 or float(np.max(raw_red_box)) < 48.0:
+                        continue
+
+                # Reject chicken feet/legs/shanks/beaks and washed-out wires on raw pixels inside snapped box
+                if sx2 > sx1 and sy2 > sy1:
+                    if _is_leg_foot_or_weak(
+                        h_ch[sy1:sy2, sx1:sx2],
+                        s_ch[sy1:sy2, sx1:sx2],
+                        r_ch[sy1:sy2, sx1:sx2],
+                        g_ch[sy1:sy2, sx1:sx2],
+                        b_ch[sy1:sy2, sx1:sx2],
+                        redness[sy1:sy2, sx1:sx2],
+                        scene_gb,
+                        conf=conf,
+                    ):
                         continue
 
                 # Reject hyper-saturated synthetic red/orange plastic objects (e.g. red cage drinker cups)
@@ -428,6 +488,25 @@ def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, tar
                 w_final = max(14.0 * scale_factor, min(bw_o * scale_x_det + 4.0, 28.0 * scale_factor))
                 h_final = max(13.0 * scale_factor, min(bh_o * scale_y_det + 4.0, 26.0 * scale_factor))
                 hw, hh = w_final / 2.0, h_final / 2.0
+
+                rsx1 = max(0, int((cx - hw) / scale_x_det))
+                rsy1 = max(0, int((cy - hh) / scale_y_det))
+                rsx2 = min(work_w, int((cx + hw) / scale_x_det))
+                rsy2 = min(work_h, int((cy + hh) / scale_y_det))
+                if rsx2 > rsx1 and rsy2 > rsy1:
+                    if _is_leg_foot_or_weak(
+                        h_ch[rsy1:rsy2, rsx1:rsx2],
+                        s_ch[rsy1:rsy2, rsx1:rsx2],
+                        r_ch[rsy1:rsy2, rsx1:rsx2],
+                        g_ch[rsy1:rsy2, rsx1:rsx2],
+                        b_ch[rsy1:rsy2, rsx1:rsx2],
+                        redness[rsy1:rsy2, rsx1:rsx2],
+                        scene_gb,
+                        conf=0.55,
+                        is_rescue=True,
+                    ):
+                        continue
+
                 box = [cx - hw, cy - hh, cx + hw, cy + hh]
                 mean_red = float(np.mean(comp_red))
 
