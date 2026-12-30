@@ -402,6 +402,13 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
             allow_rescue_fallback=allow_rescue_fallback,
         )
 
+    # Shared lobe/neighbor geometry helper (defined once before video loop)
+    try:
+        from app.ai.comb_detector import is_same_comb_lobe as _same_lobe
+    except Exception:
+        def _same_lobe(c1, c2, px1=0, px2=0, scale_factor=1.0, both_yolo=False):
+            return False
+
     # Frame 0: Immediate comb seeding with ultra-fast ONNX model (< 200ms) on all environments
     disp0 = cv2.resize(sample_frame, (OUT_W, OUT_H), interpolation=cv2.INTER_LINEAR)
     hens = {}
@@ -425,9 +432,9 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
             # Strip per-upload timestamp prefix so re-uploading the same video ALWAYS reuses deterministic cache
             canonical_base = re.sub(r'^upload_\d+_', '', clean_base)
             possible_cache_names = [
-                f"{canonical_base}_{f_size}_v13.json",
-                f"{clean_base}_{f_size}_v13.json",
-                f"{canonical_base}_v13.json",
+                f"{canonical_base}_{f_size}_v22.json",
+                f"{clean_base}_{f_size}_v22.json",
+                f"{canonical_base}_v22.json",
             ]
             cache_dirs = [
                 os.path.join(os.path.dirname(__file__), "cache_tracks"),
@@ -452,7 +459,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
             if video_cache is None:
                 primary_cache_dir = os.path.join(os.path.dirname(__file__), "cache_tracks")
                 os.makedirs(primary_cache_dir, exist_ok=True)
-                cache_path = os.path.join(primary_cache_dir, f"{canonical_base}_{f_size}_v13.json")
+                cache_path = os.path.join(primary_cache_dir, f"{canonical_base}_{f_size}_v22.json")
                 video_cache = {}
                 is_recording_cache = True
         except Exception as e:
@@ -492,11 +499,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
             dup = False
             for ex in dedup_init:
                 c2, b2 = ex["center"], ex["box"]
-                max_px = max(int(d.get("comb_px", 0)), int(ex.get("comb_px", 0)))
-                dx = abs(c1[0] - c2[0])
-                dy = abs(c1[1] - c2[1])
-                same_lobe = (max_px >= 2500 and dx <= 85.0 and dy <= 65.0) or (max_px >= 900 and dx <= 48.0 and dy <= 52.0)
-                if check_comb_overlap(b1, b2, c1, c2) or same_lobe:
+                if check_comb_overlap(b1, b2, c1, c2) or _same_lobe(c1, c2, d.get("comb_px", 0), ex.get("comb_px", 0), both_yolo=True):
                     dup = True
                     break
             if not dup:
@@ -650,7 +653,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
             gray = cv2.cvtColor(display, cv2.COLOR_BGR2GRAY)
 
             # 1. Multi-point Lucas-Kanade Optical Flow on active hens, tentative hens, and global camera pan grid
-            active_ids = [hid for hid, h in hens.items() if h["lost"] <= 7]
+            active_ids = [hid for hid, h in hens.items() if (f_idx - h.get("last_seen_fidx", f_idx)) <= 35]
             tent_ids = list(tentative_hens.keys())
             cam_dx, cam_dy = 0.0, 0.0
             if prev_gray is not None:
@@ -694,7 +697,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                     if status[i][0] == 1:
                         dx = float(pts_out[i][0][0] - pts_in_arr[i][0][0])
                         dy = float(pts_out[i][0][1] - pts_in_arr[i][0][1])
-                        if abs(dx) <= 32.0 and abs(dy) <= 32.0:
+                        if abs(dx) <= 45.0 and abs(dy) <= 45.0:
                             if kind == "pan":
                                 pan_dxs.append(dx)
                                 pan_dys.append(dy)
@@ -721,7 +724,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                         mdx = float(np.median([s[0] for s in shifts]))
                         mdy = float(np.median([s[1] for s in shifts]))
                         # Prevent white vertical cage wires from pinning a panning comb box behind global camera pan
-                        if pan_mag >= 0.8 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(4.5, pan_mag * 0.65):
+                        if pan_mag >= 0.4 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(3.8, pan_mag * 0.65):
                             mdx, mdy = cam_dx, cam_dy
                     elif abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1:
                         mdx, mdy = cam_dx, cam_dy
@@ -737,7 +740,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                 for tid, shifts in tent_shifts.items():
                     if len(shifts) >= 1:
                         mdx, mdy = shifts[0]
-                        if pan_mag >= 0.8 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(4.5, pan_mag * 0.65):
+                        if pan_mag >= 0.4 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(3.8, pan_mag * 0.65):
                             mdx, mdy = cam_dx, cam_dy
                     elif abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1:
                         mdx, mdy = cam_dx, cam_dy
@@ -751,7 +754,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                     )
 
                 if abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1:
-                    # Keep occluded hens (lost > 7) panning smoothly with the camera instead of freezing behind
+                    # Keep temporarily occluded hens panning smoothly with the camera instead of freezing behind
                     for hid, h_info in hens.items():
                         if hid not in hen_shifts:
                             hb = h_info["box"]
@@ -829,19 +832,18 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                 for d_idx, d in enumerate(fresh):
                     dcx, dcy = d["center"]
                     for hid, h in hens.items():
-                        if h["lost"] > 35:
+                        if (f_idx - h.get("last_seen_fidx", f_idx)) > 90:
                             continue
                         hx, hy = h["center"]
                         dist = math.hypot(dcx - hx, dcy - hy)
                         iou = compute_iou(d["box"], h["box"])
                         is_ov = check_comb_overlap(d["box"], h["box"], d["center"], h["center"])
                         max_px = max(int(h.get("comb_px", 0)), int(d.get("comb_px", 0)))
-                        # Adaptive comb-span matching: large close-up combs span 80-120px across so opposite lobes match same hen
                         dx = abs(dcx - hx)
                         dy = abs(dcy - hy)
-                        same_large_comb = (max_px >= 2500 and dx <= 95.0 and dy <= 68.0) or (max_px >= 1200 and dx <= 65.0 and dy <= 55.0)
-                        if is_ov or same_large_comb or dist <= 76.0 or (dist <= 92.0 and (iou >= 0.05 or max_px >= 900)):
-                            cost = (1.0 - iou) * 0.4 + (dist / 95.0) * 0.6
+                        same_large_comb = (max_px >= 4800 and dx <= 70.0 and dy <= 82.0) or (max_px >= 2400 and dx <= 42.0 and dy <= 42.0)
+                        if is_ov or same_large_comb or dist <= 64.0 or (dist <= 82.0 and (iou >= 0.05 or max_px >= 2400)):
+                            cost = (1.0 - iou) * 0.35 + (dist / 85.0) * 0.65
                             cands.append((cost, d_idx, hid))
 
                 cands.sort(key=lambda x: x[0])
@@ -853,12 +855,12 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                     d = fresh[d_idx]
                     nb = d["box"]
                     ob = hens[hid]["box"]
-                    # Smoothly follow the moving hen:
+                    # Snap tightly onto fresh comb detection so LK drift on white feathers clears immediately
                     hens[hid]["box"] = [
-                        0.60 * nb[0] + 0.40 * ob[0],
-                        0.60 * nb[1] + 0.40 * ob[1],
-                        0.60 * nb[2] + 0.40 * ob[2],
-                        0.60 * nb[3] + 0.40 * ob[3],
+                        0.85 * nb[0] + 0.15 * ob[0],
+                        0.85 * nb[1] + 0.15 * ob[1],
+                        0.85 * nb[2] + 0.15 * ob[2],
+                        0.85 * nb[3] + 0.15 * ob[3],
                     ]
                     hens[hid]["center"] = (
                         (hens[hid]["box"][0] + hens[hid]["box"][2]) / 2.0,
@@ -891,25 +893,24 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                     dcx, dcy = d["center"]
                     if not is_in_zone(dcx, dcy):
                         continue
-                    if not (14 <= dcx <= OUT_W - 14 and 4 <= dcy <= OUT_H - 4):
+                    if not (8 <= dcx <= OUT_W - 8 and 10 <= dcy <= OUT_H - 10):
                         continue
 
-                    # Anti-duplicate & Anti-reboxing: Check if an existing hen is already at this comb (including opposite lobes or unmatched lost hens)
+                    # Anti-duplicate & Anti-reboxing without stealing distinct neighbor hens (45-75px apart)
                     matched_existing = None
                     best_unmatched_dist = 1e9
                     for hid, h in hens.items():
-                        if h["lost"] <= 35:
-                            max_px = max(int(h.get("comb_px", 0)), int(d.get("comb_px", 0)))
+                        if (f_idx - h.get("last_seen_fidx", f_idx)) <= 90:
                             dx = abs(dcx - h["center"][0])
                             dy = abs(dcy - h["center"][1])
-                            same_lobe = (max_px >= 2500 and dx <= 85.0 and dy <= 65.0) or (max_px >= 900 and dx <= 48.0 and dy <= 52.0)
-                            if check_comb_overlap(d["box"], h["box"], d["center"], h["center"]) or same_lobe or math.hypot(dx, dy) < 16.0:
+                            same_lobe = _same_lobe(d["center"], h["center"], d.get("comb_px", 0), h.get("comb_px", 0), both_yolo=False)
+                            if check_comb_overlap(d["box"], h["box"], d["center"], h["center"]) or same_lobe or math.hypot(dx, dy) < 28.0:
                                 matched_existing = hid
                                 break
-                            # If an existing tracked hen was NOT matched on this frame (temporarily occluded/ducked), reclaim it up to 105px instead of minting a duplicate ID
+                            # Re-attach to an unmatched lost hen locally without stealing distinct neighbor hens
                             if hid not in used_hens:
                                 d_lost = math.hypot(dx, dy)
-                                reattach_lim = 105.0 if h["lost"] >= 2 else 78.0
+                                reattach_lim = 75.0 if h["lost"] >= 2 else 52.0
                                 if d_lost <= reattach_lim and d_lost < best_unmatched_dist:
                                     best_unmatched_dist = d_lost
                                     matched_existing = hid
@@ -933,14 +934,14 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                     if is_body:
                         continue
 
-                    # Always promote high-conf YOLO or verified large crimson combs immediately inside safe interior
-                    # so panning combs appear instantaneously without 1-2s delay.
+                    # Only genuine high-confidence YOLO detections promote immediately;
+                    # Rescue (c=0.55) and low-conf YOLO require 2 consistent adjacent hits so 1-frame bar/wire noise never overcounts.
                     det_conf = float(d.get("conf", 0.0))
                     det_px = int(d.get("comb_px", 0))
-                    is_strong_comb = (det_conf != 0.55 and det_conf >= 0.36) or (det_conf == 0.55 and det_px >= 600)
+                    is_strong_comb = (det_conf != 0.55 and det_conf >= 0.42)
                     if is_strong_comb:
                         reclaimed_hid = None
-                        best_ret_dist = 115.0
+                        best_ret_dist = 95.0
                         for r_hid, r_info in list(retired_hens.items()):
                             if r_hid in hens:
                                 continue
@@ -968,7 +969,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                         continue
 
                     best_tid = None
-                    best_tdist = 75.0
+                    best_tdist = 40.0
                     for tid, tdata in tentative_hens.items():
                         tdist = math.hypot(dcx - tdata["center"][0], dcy - tdata["center"][1])
                         if tdist < best_tdist:
@@ -986,7 +987,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                         if t["hits"] >= 2:
                             # Re-attach original sequential ID if the same hen briefly dipped out of view & returned
                             reclaimed_hid = None
-                            best_ret_dist = 115.0
+                            best_ret_dist = 95.0
                             for r_hid, r_info in list(retired_hens.items()):
                                 if r_hid in hens:
                                     continue
@@ -1024,11 +1025,11 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                         }
                         updated_tentative.add(tid)
 
-                # Clean tentative tracks that don't get confirmed
+                # Clean tentative tracks that don't confirm cleanly across consecutive updates
                 for tid in list(tentative_hens.keys()):
                     if tid not in updated_tentative:
                         tentative_hens[tid]["lost"] += 1
-                        if tentative_hens[tid]["lost"] >= 4:
+                        if tentative_hens[tid]["lost"] >= 2:
                             del tentative_hens[tid]
 
             # 3. Dispatch crisp frame when AI worker is ready (live camera only)
@@ -1040,7 +1041,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                             ai_frame_idx = f_idx
                             last_ai_sent_fidx = f_idx
 
-            # 4. Clean retirement with short Re-ID memory (prevents duplicate IDs #34/#35/#36 when hen dips head briefly)
+            # 4. Clean retirement with short Re-ID memory (prevents duplicate IDs when hen dips or shakes near border)
             for r_hid in list(retired_hens.keys()):
                 if (f_idx - retired_hens[r_hid]["retired_at"]) > 210:
                     del retired_hens[r_hid]
@@ -1050,9 +1051,10 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                 cx, cy = hens[hid]["center"]
                 exited_screen = (cx < 2 or cx > OUT_W - 2 or cy < 2 or cy > OUT_H - 2 or
                                  b[2] < 2 or b[0] > OUT_W - 2 or b[3] < 2 or b[1] > OUT_H - 2)
-                lost_too_long = hens[hid]["lost"] > 30
+                firmly_offscreen = (cx < -8 or cx > OUT_W + 8 or cy < -8 or cy > OUT_H + 8)
+                lost_too_long = (f_idx - hens[hid].get("last_seen_fidx", f_idx)) > 90
                 if exited_screen or lost_too_long:
-                    if not exited_screen:
+                    if not firmly_offscreen:
                         retired_hens[hid] = {
                             "center": (cx, cy),
                             "retired_at": f_idx,
@@ -1060,17 +1062,16 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                         }
                     del hens[hid]
 
-            # 5. Visible hens: adaptive frame-age persistence (never disappears early if AI runs every 20 frames on battery)
-            stale_limit = max(22, min(42, ai_update_gap + 16))
+            # 5. Visible hens: adaptive frame-age persistence so LK boxes bridge flickers without drifting onto feathers
+            stale_limit = max(16, min(24, ai_update_gap + 12))
             candidate_hens = [
                 hid for hid, h in hens.items()
-                if (h["lost"] <= 2 or (h.get("hits", 0) >= 2 and h["lost"] <= 5)) and
-                   (f_idx - h.get("last_seen_fidx", f_idx)) <= stale_limit and
+                if (f_idx - h.get("last_seen_fidx", f_idx)) <= (stale_limit if h.get("hits", 0) >= 2 else min(10, ai_update_gap + 3)) and
                    (4 <= h["center"][0] <= OUT_W - 4 and 4 <= h["center"][1] <= OUT_H - 4) and
                    (min(OUT_W - 1, int(h["box"][2])) - max(0, int(h["box"][0])) >= 4) and
                    (min(OUT_H - 1, int(h["box"][3])) - max(0, int(h["box"][1])) >= 4)
             ]
-            # Spatial deduplication (keep distinct upper & lower cage hens; prefer already-numbered hens first)
+            # Spatial deduplication (keep distinct neighboring cage hens; prefer already-numbered hens first)
             candidate_hens.sort(key=lambda hid: (
                 0 if hens[hid].get("display_id") is not None else 1,
                 hens[hid]["lost"],
@@ -1085,11 +1086,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                 for r_hid in render_hens:
                     b2 = hens[r_hid]["box"]
                     c2 = hens[r_hid]["center"]
-                    max_px = max(int(hens[hid].get("comb_px", 0)), int(hens[r_hid].get("comb_px", 0)))
-                    dx = abs(c1[0] - c2[0])
-                    dy = abs(c1[1] - c2[1])
-                    same_lobe = (max_px >= 2500 and dx <= 85.0 and dy <= 65.0) or (max_px >= 900 and dx <= 48.0 and dy <= 52.0)
-                    if check_comb_overlap(b1, b2, c1, c2) or same_lobe:
+                    if check_comb_overlap(b1, b2, c1, c2) or _same_lobe(c1, c2, hens[hid].get("comb_px", 0), hens[r_hid].get("comb_px", 0), both_yolo=False):
                         overlap = True
                         break
                 if not overlap:

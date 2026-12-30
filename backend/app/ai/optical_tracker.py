@@ -4,7 +4,7 @@ import threading
 import cv2
 import numpy as np
 
-from app.ai.comb_detector import extract_combs, compute_iou, check_comb_overlap
+from app.ai.comb_detector import extract_combs, compute_iou, check_comb_overlap, is_same_comb_lobe
 
 
 class OpticalHenTracker:
@@ -95,7 +95,7 @@ class OpticalHenTracker:
                     for gy in (0.25, 0.50, 0.75)
                     for gx in (0.20, 0.40, 0.60, 0.80)
                 ]
-                active_ids = [hid for hid, h in self.hens.items() if h["lost"] <= 35]
+                active_ids = [hid for hid, h in self.hens.items() if h["lost"] <= 15]
                 tent_ids = list(self.tentative_hens.keys())
                 hen_shifts = {hid: [] for hid in active_ids}
                 tent_shifts = {tid: [] for tid in tent_ids}
@@ -158,7 +158,7 @@ class OpticalHenTracker:
                         if shifts:
                             mdx = float(np.median([s[0] for s in shifts]))
                             mdy = float(np.median([s[1] for s in shifts]))
-                            if pan_mag >= 0.8 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(4.5, pan_mag * 0.65):
+                            if pan_mag >= 0.4 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(3.8, pan_mag * 0.65):
                                 mdx, mdy = cam_dx, cam_dy
                         elif abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1:
                             mdx, mdy = cam_dx, cam_dy
@@ -174,7 +174,7 @@ class OpticalHenTracker:
                     for tid, shifts in tent_shifts.items():
                         if shifts:
                             mdx, mdy = shifts[0]
-                            if pan_mag >= 0.8 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(4.5, pan_mag * 0.65):
+                            if pan_mag >= 0.4 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(3.8, pan_mag * 0.65):
                                 mdx, mdy = cam_dx, cam_dy
                         elif abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1:
                             mdx, mdy = cam_dx, cam_dy
@@ -230,11 +230,7 @@ class OpticalHenTracker:
                     dup = False
                     for ex in dedup_init:
                         c2, b2 = ex["center"], ex["box"]
-                        max_px = max(int(d.get("comb_px", 0)), int(ex.get("comb_px", 0)))
-                        dx = abs(c1[0] - c2[0])
-                        dy = abs(c1[1] - c2[1])
-                        same_lobe = (max_px >= 2500 and dx <= 85.0 and dy <= 65.0) or (max_px >= 900 and dx <= 48.0 and dy <= 52.0)
-                        if check_comb_overlap(b1, b2, c1, c2) or same_lobe:
+                        if check_comb_overlap(b1, b2, c1, c2) or is_same_comb_lobe(c1, c2, d.get("comb_px", 0), ex.get("comb_px", 0), both_yolo=True):
                             dup = True
                             break
                     if not dup:
@@ -267,7 +263,7 @@ class OpticalHenTracker:
                 for d_idx, d in enumerate(fresh):
                     dcx, dcy = d["center"]
                     for hid, h in self.hens.items():
-                        if h["lost"] > 35:
+                        if h["lost"] > 15:
                             continue
                         hx, hy = h["center"]
                         dist = math.hypot(dcx - hx, dcy - hy)
@@ -276,9 +272,9 @@ class OpticalHenTracker:
                         max_px = max(int(h.get("comb_px", 0)), int(d.get("comb_px", 0)))
                         dx = abs(dcx - hx)
                         dy = abs(dcy - hy)
-                        same_large_comb = (max_px >= 2500 and dx <= 95.0 and dy <= 68.0) or (max_px >= 1200 and dx <= 65.0 and dy <= 55.0)
-                        if is_ov or same_large_comb or dist <= 76.0 or (dist <= 92.0 and (iou >= 0.05 or max_px >= 900)):
-                            cost = (1.0 - iou) * 0.4 + (dist / 95.0) * 0.6
+                        same_large_comb = (max_px >= 4800 and dx <= 70.0 and dy <= 82.0) or (max_px >= 2400 and dx <= 42.0 and dy <= 42.0)
+                        if is_ov or same_large_comb or dist <= 64.0 or (dist <= 82.0 and (iou >= 0.05 or max_px >= 2400)):
+                            cost = (1.0 - iou) * 0.35 + (dist / 85.0) * 0.65
                             cands.append((cost, d_idx, hid))
 
                 cands.sort(key=lambda x: x[0])
@@ -291,10 +287,10 @@ class OpticalHenTracker:
                     nb = d["box"]
                     ob = self.hens[hid]["box"]
                     self.hens[hid]["box"] = [
-                        0.60 * nb[0] + 0.40 * ob[0],
-                        0.60 * nb[1] + 0.40 * ob[1],
-                        0.60 * nb[2] + 0.40 * ob[2],
-                        0.60 * nb[3] + 0.40 * ob[3],
+                        0.85 * nb[0] + 0.15 * ob[0],
+                        0.85 * nb[1] + 0.15 * ob[1],
+                        0.85 * nb[2] + 0.15 * ob[2],
+                        0.85 * nb[3] + 0.15 * ob[3],
                     ]
                     self.hens[hid]["center"] = (
                         (self.hens[hid]["box"][0] + self.hens[hid]["box"][2]) / 2.0,
@@ -326,23 +322,22 @@ class OpticalHenTracker:
                     dcx, dcy = d["center"]
                     if not is_in_zone(dcx, dcy):
                         continue
-                    if not (14 <= dcx <= fw - 14 and 4 <= dcy <= fh - 4):
+                    if not (8 <= dcx <= fw - 8 and 10 <= dcy <= fh - 10):
                         continue
 
                     matched_existing = None
                     best_unmatched_dist = 1e9
                     for hid, h in self.hens.items():
-                        if h["lost"] <= 35:
-                            max_px = max(int(h.get("comb_px", 0)), int(d.get("comb_px", 0)))
+                        if h["lost"] <= 15:
                             dx = abs(dcx - h["center"][0])
                             dy = abs(dcy - h["center"][1])
-                            same_lobe = (max_px >= 2500 and dx <= 85.0 and dy <= 65.0) or (max_px >= 900 and dx <= 48.0 and dy <= 52.0)
-                            if check_comb_overlap(d["box"], h["box"], d["center"], h["center"]) or same_lobe or math.hypot(dx, dy) < 16.0:
+                            same_lobe = is_same_comb_lobe(d["center"], h["center"], d.get("comb_px", 0), h.get("comb_px", 0), both_yolo=False)
+                            if check_comb_overlap(d["box"], h["box"], d["center"], h["center"]) or same_lobe or math.hypot(dx, dy) < 28.0:
                                 matched_existing = hid
                                 break
                             if hid not in used_hens:
                                 d_lost = math.hypot(dx, dy)
-                                reattach_lim = 105.0 if h["lost"] >= 2 else 78.0
+                                reattach_lim = 75.0 if h["lost"] >= 2 else 52.0
                                 if d_lost <= reattach_lim and d_lost < best_unmatched_dist:
                                     best_unmatched_dist = d_lost
                                     matched_existing = hid
@@ -368,11 +363,11 @@ class OpticalHenTracker:
 
                     det_conf = float(d.get("conf", 0.0))
                     det_px = int(d.get("comb_px", 0))
-                    is_strong_comb = (det_conf != 0.55 and det_conf >= 0.36) or (det_conf == 0.55 and det_px >= 600)
+                    is_strong_comb = (det_conf != 0.55 and det_conf >= 0.42)
 
                     def _allocate_or_reclaim_id():
                         reclaimed_hid = None
-                        best_ret_dist = 115.0
+                        best_ret_dist = 95.0
                         for r_hid, r_info in list(self.retired_hens.items()):
                             if r_hid in self.hens:
                                 continue
@@ -403,7 +398,7 @@ class OpticalHenTracker:
                         continue
 
                     best_tid = None
-                    best_tdist = 75.0
+                    best_tdist = 40.0
                     for tid, tdata in self.tentative_hens.items():
                         tdist = math.hypot(dcx - tdata["center"][0], dcy - tdata["center"][1])
                         if tdist < best_tdist:
@@ -446,12 +441,12 @@ class OpticalHenTracker:
                 for tid in list(self.tentative_hens.keys()):
                     if tid not in updated_tentative:
                         self.tentative_hens[tid]["lost"] += 1
-                        if self.tentative_hens[tid]["lost"] >= 4:
+                        if self.tentative_hens[tid]["lost"] >= 2:
                             del self.tentative_hens[tid]
 
             # 3. Clean retirement with Re-ID memory
             for r_hid in list(self.retired_hens.keys()):
-                if (f_idx - self.retired_hens[r_hid]["retired_at"]) > 210:
+                if (f_idx - self.retired_hens[r_hid]["retired_at"]) > 50:
                     del self.retired_hens[r_hid]
 
             for hid in list(self.hens.keys()):
@@ -461,9 +456,10 @@ class OpticalHenTracker:
                     cx < 2 or cx > fw - 2 or cy < 2 or cy > fh - 2
                     or b[2] < 2 or b[0] > fw - 2 or b[3] < 2 or b[1] > fh - 2
                 )
-                lost_too_long = self.hens[hid]["lost"] > 30
+                firmly_offscreen = (cx < -8 or cx > fw + 8 or cy < -8 or cy > fh + 8)
+                lost_too_long = self.hens[hid]["lost"] > 15
                 if exited_screen or lost_too_long:
-                    if not exited_screen:
+                    if not firmly_offscreen:
                         self.retired_hens[hid] = {
                             "center": (cx, cy),
                             "retired_at": f_idx,
@@ -474,7 +470,7 @@ class OpticalHenTracker:
             # 4. Spatial deduplication before rendering
             candidate_hens = [
                 hid for hid, h in self.hens.items()
-                if (h["lost"] <= 2 or (h.get("hits", 0) >= 2 and h["lost"] <= 5))
+                if (h["lost"] <= 1 or (h.get("hits", 0) >= 2 and h["lost"] <= 3))
                 and (4 <= h["center"][0] <= fw - 4 and 4 <= h["center"][1] <= fh - 4)
                 and (min(fw - 1, int(h["box"][2])) - max(0, int(h["box"][0])) >= 4)
                 and (min(fh - 1, int(h["box"][3])) - max(0, int(h["box"][1])) >= 4)
@@ -494,11 +490,7 @@ class OpticalHenTracker:
                 for r_hid in render_hens:
                     b2 = self.hens[r_hid]["box"]
                     c2 = self.hens[r_hid]["center"]
-                    max_px = max(int(self.hens[hid].get("comb_px", 0)), int(self.hens[r_hid].get("comb_px", 0)))
-                    dx = abs(c1[0] - c2[0])
-                    dy = abs(c1[1] - c2[1])
-                    same_lobe = (max_px >= 2500 and dx <= 85.0 and dy <= 65.0) or (max_px >= 900 and dx <= 48.0 and dy <= 52.0)
-                    if check_comb_overlap(b1, b2, c1, c2) or same_lobe:
+                    if check_comb_overlap(b1, b2, c1, c2) or is_same_comb_lobe(c1, c2, self.hens[hid].get("comb_px", 0), self.hens[r_hid].get("comb_px", 0), both_yolo=False):
                         overlap = True
                         break
                 if not overlap:

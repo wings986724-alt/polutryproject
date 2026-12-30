@@ -57,6 +57,23 @@ def check_comb_overlap(b1, b2, c1=None, c2=None):
     return False
 
 
+def is_same_comb_lobe(c1, c2, px1=0, px2=0, scale_factor=1.0, both_yolo=False):
+    """
+    Detect if two detections are opposite lobes/wattles of the same close-up comb while keeping
+    distinct neighboring caged hens (40-75px apart) cleanly separated.
+    """
+    max_px = max(int(px1), int(px2))
+    dx = abs(c1[0] - c2[0])
+    dy = abs(c1[1] - c2[1])
+    if max_px >= 4800:
+        return dx <= 65.0 * scale_factor and dy <= 80.0 * scale_factor
+    if max_px >= 2400:
+        if both_yolo:
+            return dx <= 28.0 * scale_factor and dy <= 30.0 * scale_factor
+        return dx <= 32.0 * scale_factor and dy <= 34.0 * scale_factor
+    return False
+
+
 def _is_leg_foot_or_weak(h_box, s_box, r_box, g_box, b_box, raw_red_box, scene_gb, conf=0.55, is_rescue=False):
     """
     Biological carotenoid vs hemoglobin filter on raw un-boosted pixels inside the snapped box.
@@ -381,17 +398,12 @@ def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, tar
             duplicate = False
             for ex in dedup:
                 c2, b2 = ex["center"], ex["box"]
-                if check_comb_overlap(b1, b2, c1, c2):
+                if check_comb_overlap(b1, b2, c1, c2) or is_same_comb_lobe(
+                    c1, c2, d.get("comb_px", 0), ex.get("comb_px", 0), scale_factor=scale_factor, both_yolo=True
+                ):
                     duplicate = True
                     break
-                ex_px = max(ex.get("comb_px", 0), d.get("comb_px", 0))
-                if ex_px >= 2500:
-                    dx_lim, dy_lim = 75.0 * scale_factor, 65.0 * scale_factor
-                elif ex_px >= 900:
-                    dx_lim, dy_lim = 48.0 * scale_factor, 52.0 * scale_factor
-                else:
-                    dx_lim, dy_lim = 14.0 * scale_factor, 14.0 * scale_factor
-                if abs(c1[0] - c2[0]) < dx_lim and abs(c1[1] - c2[1]) < dy_lim:
+                if abs(c1[0] - c2[0]) < 18.0 * scale_factor and abs(c1[1] - c2[1]) < 18.0 * scale_factor:
                     duplicate = True
                     break
             if not duplicate:
@@ -474,6 +486,12 @@ def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, tar
                 if p90_s >= 192.0 or s180_frac >= 0.20:
                     continue
 
+                # Reject small faint bar/wire specks behind cages while keeping small crisp real combs
+                if orig_px < 400:
+                    raw_med_fg = float(np.median(redness[ry:ry + rh, rx:rx + rw][roi_fg]))
+                    if raw_med_fg < 34.0 or mean_s < 82.0:
+                        continue
+
                 # Dual Biological Signature Gate: rejects orange chicken feet/legs (medH=4..12, G>B), feed pellets & wire
                 is_true_crimson = (med_h_c >= 164.0) or (med_h_c <= 3.0 and max_red >= 44.0 and med_rg >= med_rb - 2.0)
                 is_sunlit_scarlet = (max_red >= 56.0) and (p85_red >= 38.0) and (med_r >= 135.0) and (mean_s >= 84.0)
@@ -531,15 +549,10 @@ def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, tar
                             ex["comb_px"] = cand["comb_px"]
                         dup = True
                         break
-                    ex_px = max(ex.get("comb_px", 0), cand["comb_px"])
-                    min_px = min(ex.get("comb_px", 0), cand["comb_px"])
-                    if ex_px >= 2500 and min_px < ex_px * 0.25:
-                        dx_lim, dy_lim = 64.0 * scale_factor, 66.0 * scale_factor
-                    elif ex_px >= 900:
-                        dx_lim, dy_lim = 48.0 * scale_factor, 52.0 * scale_factor
-                    else:
-                        dx_lim, dy_lim = 22.0 * scale_factor, 30.0 * scale_factor
-                    if abs(cx - ex["center"][0]) < dx_lim and abs(cy - ex["center"][1]) < dy_lim:
+                    if is_same_comb_lobe((cx, cy), ex["center"], cand["comb_px"], ex.get("comb_px", 0), scale_factor=scale_factor, both_yolo=False):
+                        dup = True
+                        break
+                    if abs(cx - ex["center"][0]) < 24.0 * scale_factor and abs(cy - ex["center"][1]) < 28.0 * scale_factor:
                         dup = True
                         break
                 if not dup:

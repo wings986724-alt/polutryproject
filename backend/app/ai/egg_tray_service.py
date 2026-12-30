@@ -458,16 +458,16 @@ def filter_top_view_trays(
             # Oblique back-row trays appear wider vertically foreshortened (AR up to 2.40) but contain dense eggs + rim
             backrow_ok[idx_b] = (white_f >= 0.24 and sat_f >= 0.12 and v_std >= 52.0)
 
-    # 1. Top view trays are roughly square (allow foreshortened back-row egg trays up to AR 2.40 only when verified)
+    # 1. Top view trays are roughly square (accept shadowed/tilted verified trays down to 0.34; back-row oblique up to AR 2.40)
     shape_mask = (
         visual_ok
         & (
-            ((aspect_ratios >= 0.62) & (aspect_ratios <= 1.62) & (confs >= 0.50))
+            ((aspect_ratios >= 0.62) & (aspect_ratios <= 1.62) & (confs >= 0.34))
             | ((aspect_ratios > 1.62) & (aspect_ratios <= 2.40) & (confs >= 0.72) & backrow_ok)
         )
     )
     if np.sum(shape_mask) == 0:
-        shape_mask = visual_ok & (aspect_ratios >= 0.60) & (aspect_ratios <= 1.62) & (confs >= 0.38)
+        shape_mask = visual_ok & (aspect_ratios >= 0.60) & (aspect_ratios <= 1.62) & (confs >= 0.30)
 
     if np.sum(shape_mask) == 0:
         return np.array([]), np.array([])
@@ -478,20 +478,36 @@ def filter_top_view_trays(
     c_widths = widths[shape_mask]
     c_areas = areas[shape_mask]
 
-    # Reject low-confidence flat wall/ceiling corner anomalies when real stacks are high confidence
-    if len(c_confs) >= 4 and float(np.median(c_confs)) >= 0.76:
-        non_wall = ~((c_confs < 0.68) & (c_vstd < 58.0))
+    # Reject low-confidence flat wall/ceiling/border sliver anomalies when real stacks are high confidence
+    if len(c_confs) >= 4 and float(np.median(c_confs)) >= 0.74:
+        non_wall = ~((c_confs < 0.64) & (c_vstd < 58.0))
         if np.sum(non_wall) >= 3:
             c_boxes = c_boxes[non_wall]
             c_confs = c_confs[non_wall]
             c_widths = c_widths[non_wall]
             c_areas = c_areas[non_wall]
 
-    # 2. Relative Area Consistency: back/top-row perspective trays can be ~32% area of front-row trays
+    # 2. Relative Area Consistency: back/top-row perspective trays can be ~34% area of front-row trays
+    # (extreme oblique back-row up to 18% only when backrow_ok + conf>=0.72), while cropped border slices (<60% width) are excluded
     ref_area = np.median(c_areas)
     ref_width = np.median(c_widths)
-
-    size_mask = (c_areas >= ref_area * 0.32) & (c_widths >= ref_width * 0.55)
+    c_ars = c_widths / np.maximum(1.0, (c_areas / np.maximum(1.0, c_widths)))
+    if hsv_img is not None:
+        c_back = np.array([
+            (_box_visual_stats(hsv_img, b)[1] >= 0.24 and _box_visual_stats(hsv_img, b)[0] >= 0.12 and _box_visual_stats(hsv_img, b)[3] >= 52.0)
+            for b in c_boxes
+        ], dtype=bool)
+        size_mask = ((c_areas >= ref_area * 0.34) | (c_back & (c_confs >= 0.72) & (c_areas >= ref_area * 0.18))) & (c_widths >= ref_width * 0.60)
+    else:
+        size_mask = (c_areas >= ref_area * 0.34) & (c_widths >= ref_width * 0.60)
+    if hsv_img is not None and len(c_boxes) >= 3:
+        img_w_top = float(hsv_img.shape[1])
+        not_border_cut = ~(
+            ((c_boxes[:, 0] <= 3.0) | (c_boxes[:, 2] >= img_w_top - 3.0))
+            & (c_widths < ref_width * 0.68)
+            & (c_confs < 0.62)
+        )
+        size_mask = size_mask & not_border_cut
 
     final_boxes = c_boxes[size_mask]
     final_confs = c_confs[size_mask]
@@ -596,6 +612,147 @@ def draw_validated_top_detections(img: np.ndarray, boxes: np.ndarray, confs: np.
     return annotated
 
 
+def detect_top_view_with_adaptive_thresholds(
+    model: YOLO,
+    top_img: np.ndarray,
+    raw_img: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Runs multi-scale Top View detection (960 / 800 / 1120px) + interior grid gap recovery so
+    any shadowed, tilted, or surrounded stack missed at a single scale is accurately recovered
+    without introducing duplicate overlaps or background clutter.
+    """
+    visual_ref = raw_img if raw_img is not None else top_img
+    merged_b: List[np.ndarray] = []
+    merged_c: List[float] = []
+
+    for sz in (960, 800, 1120):
+        res = model(top_img, conf=0.25, iou=0.50, imgsz=sz, verbose=False)[0]
+        raw_b = res.boxes.xyxy.cpu().numpy()
+        raw_c = res.boxes.conf.cpu().numpy()
+        if len(raw_b) == 0:
+            continue
+        f_b, f_c = filter_top_view_trays(raw_b, raw_c, img=visual_ref)
+        if len(f_b) == 0:
+            continue
+        if len(merged_b) == 0:
+            merged_b = list(f_b)
+            merged_c = list(f_c)
+            continue
+
+        ref_w = float(np.median([b[2] - b[0] for b in merged_b]))
+        ref_h = float(np.median([b[3] - b[1] for b in merged_b]))
+        for b, cf in zip(f_b, f_c):
+            bw = float(b[2] - b[0])
+            bh = float(b[3] - b[1])
+            cx = (b[0] + b[2]) / 2.0
+            cy = (b[1] + b[3]) / 2.0
+            ba = max(1.0, bw * bh)
+            overlaps = False
+            min_edge_gap = float("inf")
+            for eb in merged_b:
+                ew = max(1.0, float(eb[2] - eb[0]))
+                eh = max(1.0, float(eb[3] - eb[1]))
+                ea = ew * eh
+                ecx = (eb[0] + eb[2]) / 2.0
+                ecy = (eb[1] + eb[3]) / 2.0
+                ix1, iy1 = max(float(b[0]), float(eb[0])), max(float(b[1]), float(eb[1]))
+                ix2, iy2 = min(float(b[2]), float(eb[2])), min(float(b[3]), float(eb[3]))
+                inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                iou = inter / max(1.0, ba + ea - inter)
+                cont = inter / min(ba, ea)
+                if iou > 0.24 or cont > 0.42 or (abs(cx - ecx) < ref_w * 0.56 and abs(cy - ecy) < ref_h * 0.56):
+                    overlaps = True
+                    break
+                dx_g = max(0.0, max(float(b[0]) - float(eb[2]), float(eb[0]) - float(b[2])))
+                dy_g = max(0.0, max(float(b[1]) - float(eb[3]), float(eb[1]) - float(b[3])))
+                gap = float((dx_g * dx_g + dy_g * dy_g) ** 0.5)
+                if gap < min_edge_gap:
+                    min_edge_gap = gap
+            # Only supplement with non-overlapping trays attached to the tray cluster (reject distant clutter)
+            if not overlaps and min_edge_gap <= ref_w * 0.22 and bw >= ref_w * 0.65 and bh >= ref_h * 0.60:
+                merged_b.append(b)
+                merged_c.append(float(cf))
+
+    if len(merged_b) == 0:
+        return np.array([]), np.array([])
+
+    # Interior Grid Hole Recovery: inspect empty interior cells surrounded horizontally/vertically
+    # by already-detected trays and run a local zoomed probe on any unboxed grid slot.
+    if len(merged_b) >= 6:
+        arr_b = np.array(merged_b)
+        ref_w = float(np.median(arr_b[:, 2] - arr_b[:, 0]))
+        ref_h = float(np.median(arr_b[:, 3] - arr_b[:, 1]))
+        h_img, w_img = top_img.shape[:2]
+        hsv_raw = cv2.cvtColor(visual_ref, cv2.COLOR_BGR2HSV)
+
+        # Estimate candidate missing interior cell centers from opposite neighbors (2x pitch apart horizontally or vertically)
+        centers = [((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0, b) for b in merged_b]
+        hole_probes: List[Tuple[float, float]] = []
+        for i, (x1c, y1c, _) in enumerate(centers):
+            for j in range(i + 1, len(centers)):
+                x2c, y2c, _ = centers[j]
+                dx = abs(x2c - x1c)
+                dy = abs(y2c - y1c)
+                # Two vertically bracketing trays in same column (~1.5x to 2.5x tray height apart) OR horizontally bracketing (~1.5x to 2.5x width)
+                is_vert_pair = (dx <= ref_w * 0.45) and (ref_h * 1.45 <= dy <= ref_h * 2.45)
+                is_horiz_pair = (dy <= ref_h * 0.45) and (ref_w * 1.45 <= dx <= ref_w * 2.45)
+                if not (is_vert_pair or is_horiz_pair):
+                    continue
+                mx, my = (x1c + x2c) / 2.0, (y1c + y2c) / 2.0
+                if not any(abs(mx - ecx) < ref_w * 0.58 and abs(my - ecy) < ref_h * 0.58 for ecx, ecy, _ in centers):
+                    if not any(abs(mx - hx) < ref_w * 0.50 and abs(my - hy) < ref_h * 0.50 for hx, hy in hole_probes):
+                        hole_probes.append((mx, my))
+
+        for mx, my in hole_probes[:6]:
+            rx1 = max(0, int(mx - ref_w * 0.50))
+            ry1 = max(0, int(my - ref_h * 0.50))
+            rx2 = min(w_img, int(mx + ref_w * 0.50))
+            ry2 = min(h_img, int(my + ref_h * 0.50))
+            if (rx2 - rx1) < ref_w * 0.65 or (ry2 - ry1) < ref_h * 0.65:
+                continue
+            cand_box = np.array([rx1, ry1, rx2, ry2], dtype=np.float32)
+            sat_f, white_f, warm_f, v_std = _box_visual_stats(hsv_raw, cand_box)
+            if v_std < 48.0 or not ((white_f >= 0.22) or (warm_f >= 0.30) or (sat_f >= 0.24)):
+                continue
+
+            # Local zoomed YOLO verification inside padded neighborhood around the hole
+            px1 = max(0, int(mx - ref_w * 1.15))
+            py1 = max(0, int(my - ref_h * 1.15))
+            px2 = min(w_img, int(mx + ref_w * 1.15))
+            py2 = min(h_img, int(my + ref_h * 1.15))
+            crop_top = top_img[py1:py2, px1:px2]
+            if crop_top.size == 0:
+                continue
+            p_res = model(crop_top, conf=0.20, iou=0.45, imgsz=640, verbose=False)[0]
+            pb = p_res.boxes.xyxy.cpu().numpy()
+            pc = p_res.boxes.conf.cpu().numpy()
+            if len(pb) > 0:
+                best_b = None
+                best_c = 0.0
+                for lb, lc in zip(pb, pc):
+                    gb = np.array([lb[0] + px1, lb[1] + py1, lb[2] + px1, lb[3] + py1], dtype=np.float32)
+                    gw, gh = float(gb[2] - gb[0]), float(gb[3] - gb[1])
+                    gcx, gcy = (gb[0] + gb[2]) / 2.0, (gb[1] + gb[3]) / 2.0
+                    gar = gw / max(1.0, gh)
+                    if (
+                        0.60 <= gar <= 1.65
+                        and gw >= ref_w * 0.62
+                        and gh >= ref_h * 0.60
+                        and abs(gcx - mx) <= ref_w * 0.40
+                        and abs(gcy - my) <= ref_h * 0.40
+                        and float(lc) > best_c
+                    ):
+                        best_c = float(lc)
+                        best_b = gb
+                if best_b is not None:
+                    merged_b.append(best_b)
+                    merged_c.append(best_c)
+                    centers.append(((best_b[0] + best_b[2]) / 2.0, (best_b[1] + best_b[3]) / 2.0, best_b))
+
+    return np.array(merged_b), np.array(merged_c)
+
+
 def detect_side_view_with_adaptive_thresholds(
     model: YOLO,
     side_img: np.ndarray,
@@ -689,13 +846,8 @@ def analyze_dual_egg_trays(img1_bytes: bytes, img2_bytes: bytes) -> Dict[str, An
             side_img = img2
             side_img_raw = img2_raw
 
-    # 1. Top View Detection (High-res 960px on CLAHE image; iou=0.45 prevents merged edge boxes from suppressing adjacent trays)
-    top_res = model(top_img, conf=0.30, iou=0.45, imgsz=960, verbose=False)[0]
-    raw_top_boxes = top_res.boxes.xyxy.cpu().numpy()
-    raw_top_confs = top_res.boxes.conf.cpu().numpy()
-
-    # Filter top view boxes using raw un-CLAHE'd pixels: eliminates bare walls, ceiling corners, and split overlaps
-    top_boxes, top_confs = filter_top_view_trays(raw_top_boxes, raw_top_confs, img=top_img_raw)
+    # 1. Top View Detection (Multi-scale 960/800/1120 + raw-pixel wall filtering + interior grid gap recovery)
+    top_boxes, top_confs = detect_top_view_with_adaptive_thresholds(model, top_img, raw_img=top_img_raw)
     num_stacks = len(top_boxes)
 
     if num_stacks > 0:
