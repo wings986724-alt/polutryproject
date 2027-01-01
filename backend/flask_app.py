@@ -113,7 +113,8 @@ def get_tracking_model():
             try:
                 import onnxruntime as ort
                 sess_opts = ort.SessionOptions()
-                sess_opts.intra_op_num_threads = 1 if IS_CLOUD_ENV else min(4, os.cpu_count() or 2)
+                # Avoid hybrid-CPU cross-core thrashing on local machines (threads=2 is ~3x faster than 4)
+                sess_opts.intra_op_num_threads = 1 if IS_CLOUD_ENV else min(2, os.cpu_count() or 2)
                 sess_opts.inter_op_num_threads = 1
                 sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
                 try:

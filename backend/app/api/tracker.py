@@ -105,6 +105,7 @@ def live_frame(
     frame_number: int = Form(0),
     video_time: float = Form(0.0),
     sid: Optional[str] = Form(None),
+    sync: Optional[int] = Form(0),
 ):
     tracker = _get_live_tracker(sid)
 
@@ -115,12 +116,12 @@ def live_frame(
     if img is None:
         return {"success": False, "error": "Cannot decode frame"}
 
-    result = tracker.process_live_frame(img, frame_number, video_time)
+    result = tracker.process_live_frame(img, frame_number, video_time, async_mode=not bool(sync))
     return result
 
 
 @router.websocket("/ws_live")
-async def ws_live_frame(websocket: WebSocket, sid: Optional[str] = Query(None)):
+async def ws_live_frame(websocket: WebSocket, sid: Optional[str] = Query(None), sync: Optional[int] = Query(0)):
     """
     Persistent low-latency binary WebSocket endpoint for live camera comb detection.
     Packet format: [uint32 LE seq_id][uint32 LE frame_number][float64 LE video_time][JPEG bytes]
@@ -129,6 +130,7 @@ async def ws_live_frame(websocket: WebSocket, sid: Optional[str] = Query(None)):
     import struct
     await websocket.accept()
     tracker = _get_live_tracker(sid)
+    async_mode = not bool(sync)
     try:
         while True:
             data = await websocket.receive_bytes()
@@ -142,12 +144,17 @@ async def ws_live_frame(websocket: WebSocket, sid: Optional[str] = Query(None)):
             if len(data) > 18 and not (data[0] == 0xFF and data[1] == 0xD8):
                 seq_id, frame_number, video_time = struct.unpack("<IId", data[:16])
                 jpg_bytes = data[16:]
-            np_arr = np.frombuffer(jpg_bytes, np.uint8)
-            img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-            if img is None:
+            def _decode_and_track():
+                np_arr = np.frombuffer(jpg_bytes, np.uint8)
+                img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+                if img is None:
+                    return None
+                return tracker.process_live_frame(img, frame_number, video_time, async_mode)
+
+            result = await asyncio.to_thread(_decode_and_track)
+            if result is None:
                 await websocket.send_json({"success": False, "error": "Cannot decode frame", "seq_id": seq_id})
                 continue
-            result = await asyncio.to_thread(tracker.process_live_frame, img, frame_number, video_time)
             result["seq_id"] = seq_id
             await websocket.send_json(result)
     except WebSocketDisconnect:

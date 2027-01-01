@@ -348,13 +348,22 @@ class WorldLocationRegistry:
             pred_cx, pred_cy, max_r, n_anch = self.predict_screen_pos(
                 rec, active_hens, cum_pan_x, cum_pan_y
             )
+            world_cx = rec["wx"] + cum_pan_x
+            world_cy = rec["wy"] + cum_pan_y
             # Only consider predictions near or inside the visible viewport
-            if (
+            in_view_pred = not (
                 pred_cx < -70.0
                 or pred_cx > frame_w + 70.0
                 or pred_cy < -55.0
                 or pred_cy > frame_h + 55.0
-            ):
+            )
+            in_view_world = not (
+                world_cx < -70.0
+                or world_cx > frame_w + 70.0
+                or world_cy < -55.0
+                or world_cy > frame_h + 55.0
+            )
+            if not in_view_pred and not in_view_world:
                 continue
 
             r_px = max(1, int(rec.get("comb_px", 0)))
@@ -362,21 +371,29 @@ class WorldLocationRegistry:
                 det = ai_dets[d_idx]
                 dcx, dcy = det["center"]
                 dist = math.hypot(dcx - pred_cx, dcy - pred_cy)
-                if dist > max_r:
-                    continue
-                # Vertical tier sanity check: cage rows don't teleport 60+ px vertically when panning
-                v_limit = 54.0 if n_anch == 0 else 62.0
-                if abs(dcy - pred_cy) > v_limit:
+                wdist = math.hypot(dcx - world_cx, dcy - world_cy)
+
+                use_world_fallback = (
+                    n_anch > 0
+                    and in_view_world
+                    and wdist <= 58.0
+                    and abs(dcy - world_cy) <= 48.0
+                )
+                use_pred = in_view_pred and dist <= max_r and abs(dcy - pred_cy) <= (54.0 if n_anch == 0 else 62.0)
+
+                if not use_pred and not use_world_fallback:
                     continue
 
+                eff_dist = dist if use_pred else wdist * 1.05
+                eff_max_r = max_r if use_pred else 58.0
                 d_px = max(1, int(det.get("comb_px", 0)))
                 size_ratio = float(max(d_px, r_px)) / float(max(1, min(d_px, r_px)))
-                if dist > 38.0 and size_ratio > 7.5:
+                if eff_dist > 38.0 and size_ratio > 7.5:
                     continue
 
                 # Favor anchor-backed matches and closer spatial proximity
-                anch_factor = 0.78 if n_anch >= 2 else (0.90 if n_anch == 1 else 1.0)
-                norm_cost = (dist / max(1.0, max_r)) * anch_factor
+                anch_factor = 0.78 if (use_pred and n_anch >= 2) else (0.90 if (use_pred and n_anch == 1) else 1.0)
+                norm_cost = (eff_dist / max(1.0, eff_max_r)) * anch_factor
                 pairs.append((norm_cost, d_idx, r_hid))
 
         if not pairs:

@@ -23,9 +23,9 @@ if _IS_CLOUD:
     except Exception:
         pass
 else:
-    torch.set_num_threads(min(6, os.cpu_count() or 4))
+    torch.set_num_threads(min(2, os.cpu_count() or 2))
     try:
-        torch.set_num_interop_threads(2)
+        torch.set_num_interop_threads(1)
     except Exception:
         pass
 torch.set_grad_enabled(False)

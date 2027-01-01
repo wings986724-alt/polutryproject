@@ -19,9 +19,9 @@ if _is_cloud_proc:
     os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
     os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
 else:
-    os.environ.setdefault("OMP_NUM_THREADS", "4")
-    os.environ.setdefault("MKL_NUM_THREADS", "4")
-    os.environ.setdefault("OPENBLAS_NUM_THREADS", "4")
+    os.environ.setdefault("OMP_NUM_THREADS", "2")
+    os.environ.setdefault("MKL_NUM_THREADS", "2")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
 
 from pathlib import Path
 # pyrefly: ignore [missing-import]
@@ -138,19 +138,17 @@ async def startup_event():
     except Exception as e:
         print(f"[WARNING] Blockchain init warning: {e}")
 
-    # Preload shared AI model locally (on cloud containers like Railway/Render, defer to on-demand to keep container startup under 1s and avoid timeouts)
+    # Preload unified low-overhead ONNX Runtime tracker session locally (avoids spawning conflicting 12-thread Ultralytics ORT session at startup)
     if os.environ.get("RENDER") == "true" or os.environ.get("RAILWAY_ENVIRONMENT") or os.environ.get("RAILWAY_SERVICE_NAME") or os.environ.get("PORT"):
-        print("[START] Cloud container active: YOLO model will load on-demand (<1s startup).")
+        print("[START] Cloud container active: AI model will load on-demand (<1s startup).")
     else:
         try:
-            from app.ai.shared_model import get_shared_model
-            import gc
-            print("[START] Initializing shared singleton YOLO model...")
-            get_shared_model()
-            gc.collect()
-            print("[OK] Shared YOLO model ready")
+            import flask_app
+            print("[START] Warming up unified ONNX comb tracker session...")
+            flask_app.get_tracking_model()
+            print("[OK] Unified ONNX comb tracker model ready")
         except Exception as e:
-            print(f"[WARNING] YOLO model preload note: {e}")
+            print(f"[WARNING] Unified tracker preload note: {e}")
 
     print(f"[START] {settings.APP_NAME} v{settings.APP_VERSION} started ({settings.ENVIRONMENT})")
 
@@ -170,8 +168,8 @@ async def api_version():
     return {
         "status": "healthy",
         "version": settings.APP_VERSION,
-        "build": "live_camera_smooth_sync_v25",
-        "deploy_time": "2027-01-01T13:55:00+05:30",
+        "build": "live_realtime_speed_v26",
+        "deploy_time": "2027-01-01T15:15:00+05:30",
     }
 
 

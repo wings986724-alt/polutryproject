@@ -1222,8 +1222,8 @@ export default function HenCombTrackingPage() {
 
       const video = videoRef.current
       if (video && video.readyState >= 2 && !video.paused && !video.ended) {
-        // Recover cleanly if a previous frame request hung > 4.5s
-        if (sendingRef.current && inFlightSinceRef.current > 0 && (Date.now() - inFlightSinceRef.current) > 4500) {
+        // Recover cleanly if a previous frame request hung > 2.5s
+        if (sendingRef.current && inFlightSinceRef.current > 0 && (Date.now() - inFlightSinceRef.current) > 2500) {
           sendingRef.current = false
           inFlightSinceRef.current = 0
         }
@@ -1249,8 +1249,8 @@ export default function HenCombTrackingPage() {
     inFlightSinceRef.current = Date.now()
 
     try {
-      // Crisp 800px capture resolution for wire/comb detail matching uploaded video parity
-      const maxDim = 800
+      // Fast 640px capture matching server tracking space while cutting JPEG payload ~3.5x for instant mobile/cloud upload
+      const maxDim = 640
       let cw = video.videoWidth
       let ch = video.videoHeight
       if (Math.max(cw, ch) > maxDim) {
@@ -1271,7 +1271,7 @@ export default function HenCombTrackingPage() {
       const seqId = ++wsSeqRef.current
       pendingSeqPanRef.current.set(seqId, { panX: sentPanX, panY: sentPanY, ts: Date.now() })
 
-      const blob = await new Promise<Blob | null>(resolve => capture.toBlob(resolve, 'image/jpeg', 0.85))
+      const blob = await new Promise<Blob | null>(resolve => capture.toBlob(resolve, 'image/jpeg', 0.78))
       if (!blob) {
         sendingRef.current = false
         inFlightSinceRef.current = 0

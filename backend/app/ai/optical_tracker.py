@@ -41,10 +41,63 @@ class OpticalHenTracker:
             self.model = get_shared_model(model_path)
 
         self.state_lock = threading.RLock()
+        self.ai_lock = threading.Lock()
+        self.ai_cond = threading.Condition(self.ai_lock)
+        self.generation_id = 0
+        self.ai_worker_started = False
+        self.ai_pending_job = None
+        self.ai_busy = False
+        self.ai_results = None
+        self.last_bg_infer_ms = 0.0
         self.reset_state()
+        self._start_ai_worker()
+
+    def _start_ai_worker(self):
+        with self.ai_lock:
+            if self.ai_worker_started:
+                return
+            self.ai_worker_started = True
+            t = threading.Thread(target=self._ai_worker_loop, daemon=True)
+            t.start()
+
+    def _ai_worker_loop(self):
+        while True:
+            with self.ai_lock:
+                while self.ai_pending_job is None:
+                    self.ai_cond.wait(timeout=1.0)
+                job = self.ai_pending_job
+                self.ai_pending_job = None
+                self.ai_busy = True
+
+            gen_id, req_fidx, req_pan_x, req_pan_y, ai_frame_in, req_fw, req_fh, req_poultry = job
+            t_ai = time.time()
+            fresh_res = None
+            try:
+                fresh_res = extract_combs(
+                    ai_frame_in,
+                    self.model,
+                    conf_thresh=0.045,
+                    imgsz=416,
+                    target_w=req_fw,
+                    target_h=req_fh,
+                    allow_rescue_fallback=req_poultry,
+                )
+            except Exception as e:
+                print(f"[TRACKER] Async AI worker error: {e}")
+            infer_ms = (time.time() - t_ai) * 1000.0
+
+            with self.ai_lock:
+                if gen_id == self.generation_id and fresh_res is not None:
+                    self.ai_results = (gen_id, req_fidx, req_pan_x, req_pan_y, req_fw, req_fh, fresh_res, infer_ms)
+                if self.ai_pending_job is None:
+                    self.ai_busy = False
 
     def reset_state(self):
         with self.state_lock:
+            with self.ai_lock:
+                self.generation_id += 1
+                self.ai_pending_job = None
+                self.ai_results = None
             self.hens = {}
             self.tentative_hens = {}
             self.retired_hens = {}
@@ -58,6 +111,9 @@ class OpticalHenTracker:
             self.latest_video_time = 0.0
             self.total_inference_count = 0
             self.poultry_confirmed = False
+            self.first_sync_done = False
+            self.pan_history = {}
+            self.last_bg_infer_ms = 0.0
             self.prev_gray = None
             self.prev_size = None
             self.cum_pan_x = 0.0
@@ -67,7 +123,7 @@ class OpticalHenTracker:
             self.ai_pan_dy = 0.0
             self.ai_fps = 30.0
 
-    def process_live_frame(self, frame, frame_number, video_time):
+    def process_live_frame(self, frame, frame_number, video_time, async_mode: bool = False):
         t0 = time.time()
         in_h, in_w = frame.shape[:2]
         if in_w <= 0 or in_h <= 0:
@@ -230,17 +286,66 @@ class OpticalHenTracker:
 
             self.prev_gray = gray
             self.prev_size = (fw, fh)
+            self.pan_history[f_idx] = (self.cum_pan_x, self.cum_pan_y)
+            if len(self.pan_history) > 240:
+                cutoff = f_idx - 240
+                for old_k in [k for k in self.pan_history if k < cutoff]:
+                    del self.pan_history[old_k]
 
-            # 2. High-precision comb extractor from crisp camera input (uploaded-video parity + Hybrid Crimson Rescue)
-            fresh = extract_combs(
-                ai_frame_in,
-                self.model,
-                conf_thresh=0.045,
-                imgsz=416,
-                target_w=fw,
-                target_h=fh,
-                allow_rescue_fallback=self.poultry_confirmed,
-            )
+            # 2. High-precision comb extractor (async non-blocking in realtime live camera, sync on frame 1 or sync=1)
+            fresh = None
+            if not async_mode or not self.first_sync_done:
+                t_ai = time.time()
+                fresh = extract_combs(
+                    ai_frame_in,
+                    self.model,
+                    conf_thresh=0.045,
+                    imgsz=416,
+                    target_w=fw,
+                    target_h=fh,
+                    allow_rescue_fallback=self.poultry_confirmed,
+                )
+                self.last_bg_infer_ms = (time.time() - t_ai) * 1000.0
+                self.first_sync_done = True
+            else:
+                with self.ai_lock:
+                    res_pkt = self.ai_results
+                    if res_pkt is not None:
+                        self.ai_results = None
+                        r_gen, r_fidx, r_px, r_py, r_fw, r_fh, r_fresh, r_ms = res_pkt
+                        if r_gen == self.generation_id and r_fw == fw and r_fh == fh:
+                            ref_px, ref_py = self.pan_history.get(r_fidx, (r_px, r_py))
+                            lag_dx = self.cum_pan_x - ref_px
+                            lag_dy = self.cum_pan_y - ref_py
+                            if abs(lag_dx) > 0.05 or abs(lag_dy) > 0.05:
+                                adjusted = []
+                                for d in r_fresh:
+                                    d_copy = dict(d)
+                                    db = d["box"]
+                                    dc = d["center"]
+                                    d_copy["box"] = [db[0] + lag_dx, db[1] + lag_dy, db[2] + lag_dx, db[3] + lag_dy]
+                                    d_copy["center"] = (dc[0] + lag_dx, dc[1] + lag_dy)
+                                    adjusted.append(d_copy)
+                                fresh = adjusted
+                            else:
+                                fresh = r_fresh
+                            self.last_bg_infer_ms = r_ms
+                    if not self.ai_busy and self.ai_pending_job is None:
+                        self.ai_pending_job = (
+                            self.generation_id,
+                            f_idx,
+                            self.cum_pan_x,
+                            self.cum_pan_y,
+                            ai_frame_in.copy(),
+                            fw,
+                            fh,
+                            self.poultry_confirmed,
+                        )
+                        self.ai_cond.notify()
+
+            if fresh is None:
+                return self._finalize_and_render(f_idx, fw, fh, video_time, t0, refresh_anchors=False)
+
             if any(float(d.get("conf", 0.0)) != 0.55 for d in fresh):
                 self.poultry_confirmed = True
 
@@ -465,7 +570,17 @@ class OpticalHenTracker:
                     det_px = int(d.get("comb_px", 0))
                     in_interior = (12 <= dcx <= fw - 12 and 10 <= dcy <= fh - 10)
                     is_strong_comb = (
-                        (det_conf != 0.55 and ((det_conf >= 0.45 and det_px >= 650) or (det_conf >= 0.26 and det_px >= 400 and in_interior)))
+                        (det_conf != 0.55 and (
+                            (det_conf >= 0.45 and det_px >= 650)
+                            or (det_conf >= 0.26 and det_px >= 400 and in_interior)
+                            or (
+                                async_mode
+                                and det_conf >= 0.22
+                                and det_px >= 200
+                                and in_interior
+                                and comb_red_evidence(display, d["box"], expand_px=4)[0] >= 10
+                            )
+                        ))
                         or (det_conf == 0.55 and self.poultry_confirmed and det_px >= 850 and in_interior)
                     )
 
@@ -552,12 +667,17 @@ class OpticalHenTracker:
                 self.ai_pan_dx = 0.0
                 self.ai_pan_dy = 0.0
 
+            return self._finalize_and_render(f_idx, fw, fh, video_time, t0, refresh_anchors=(fresh is not None))
+
+    def _finalize_and_render(self, f_idx, fw, fh, video_time, t0, refresh_anchors=True):
+        with self.state_lock:
             # Refresh neighbor anchors on fresh active hens for drift-free future Re-ID
-            for hid, h in self.hens.items():
-                if h.get("display_id") is not None and h["lost"] <= 1:
-                    h["anchors"] = snapshot_neighbor_anchors(
-                        hid, h["center"][0], h["center"][1], self.hens
-                    )
+            if refresh_anchors:
+                for hid, h in self.hens.items():
+                    if h.get("display_id") is not None and h["lost"] <= 1:
+                        h["anchors"] = snapshot_neighbor_anchors(
+                            hid, h["center"][0], h["center"][1], self.hens
+                        )
 
             # 3. Persistent Whole-Session Retirement (never forget numbered hens on exit or long occlusion)
             for hid in list(self.hens.keys()):
@@ -673,5 +793,6 @@ class OpticalHenTracker:
                 "visible_hens": len(out_detections),
                 "ai_frames": self.total_inference_count,
                 "ai_fps": round(fps, 1),
+                "bg_ai_ms": round(self.last_bg_infer_ms, 1),
                 "annotated_frame": None,
             }
