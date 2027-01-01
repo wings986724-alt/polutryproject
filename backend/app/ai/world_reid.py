@@ -19,6 +19,9 @@ def estimate_background_pan(
     curr_gray: Optional[np.ndarray],
     prev_pts: Optional[np.ndarray] = None,
     min_std: float = 12.0,
+    max_shift: float = 75.0,
+    win_size: int = 21,
+    max_level: int = 3,
 ) -> Tuple[float, float, bool, Optional[np.ndarray]]:
     """
     Estimate global background camera motion `(cam_dx, cam_dy)` between frames.
@@ -49,8 +52,8 @@ def estimate_background_pan(
         curr_gray,
         pts,
         None,
-        winSize=(21, 21),
-        maxLevel=3,
+        winSize=(win_size, win_size),
+        maxLevel=max_level,
         criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 20, 0.03),
     )
     if nxt is None or st is None:
@@ -58,7 +61,7 @@ def estimate_background_pan(
 
     st_flat = st.reshape(-1) == 1
     if err is not None:
-        st_flat = st_flat & (err.reshape(-1) < 28.0)
+        st_flat = st_flat & (err.reshape(-1) < 32.0)
 
     if int(np.count_nonzero(st_flat)) < 6:
         # Refresh corners on prev_gray and retry once cleanly
@@ -68,7 +71,7 @@ def estimate_background_pan(
         if fresh_pts is None or len(fresh_pts) < 6:
             return 0.0, 0.0, False, None
         nxt, st, err = cv2.calcOpticalFlowPyrLK(
-            prev_gray, curr_gray, fresh_pts, None, winSize=(21, 21), maxLevel=3
+            prev_gray, curr_gray, fresh_pts, None, winSize=(win_size, win_size), maxLevel=max_level
         )
         if nxt is None or st is None:
             return 0.0, 0.0, False, None
@@ -102,7 +105,8 @@ def estimate_background_pan(
         )
 
     # Reject chaotic / blurry occlusion frames (e.g. hand covering lens)
-    if mad_x > 5.0 or mad_y > 5.0:
+    max_mad = max(5.0, min(14.0, max_shift * 0.12))
+    if mad_x > max_mad or mad_y > max_mad:
         return 0.0, 0.0, False, kept_new
 
     # Deadband tiny sub-pixel sensor noise (< 0.25 px)
@@ -111,8 +115,8 @@ def estimate_background_pan(
     if abs(med_dy) < 0.25:
         med_dy = 0.0
 
-    # Clamp single-frame pan spikes to prevent optical-flow corruption
-    if abs(med_dx) > 75.0 or abs(med_dy) > 55.0:
+    # Clamp single-step pan spikes to prevent optical-flow corruption
+    if abs(med_dx) > max_shift or abs(med_dy) > max_shift * 0.8:
         return 0.0, 0.0, False, kept_new
 
     return med_dx, med_dy, True, kept_new

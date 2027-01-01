@@ -98,7 +98,20 @@ export default function HenCombTrackingPage() {
   const totalCountRef = useRef<number>(0)
   const visibleCountRef = useRef<number>(0)
 
-  const SEND_FPS = 10
+  // Real-time 30 FPS client-side optical motion flow & persistent binary WebSocket refs
+  const flowCanvasRef = useRef<HTMLCanvasElement | null>(null)
+  const prevLumaRef = useRef<Uint8Array | null>(null)
+  const prevFlowSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 })
+  const prevVideoTimeRef = useRef<number>(-1)
+  const lastFlowTickRef = useRef<number>(0)
+  const clientPanXRef = useRef<number>(0)
+  const clientPanYRef = useRef<number>(0)
+  const wsRef = useRef<WebSocket | null>(null)
+  const wsSeqRef = useRef<number>(0)
+  const pendingSeqPanRef = useRef<Map<number, { panX: number; panY: number; ts: number }>>(new Map())
+  const inFlightSinceRef = useRef<number>(0)
+
+  const SEND_FPS = 15
 
   useEffect(() => {
     captureRef.current = document.createElement('canvas')
@@ -455,6 +468,27 @@ export default function HenCombTrackingPage() {
     }
   }, [streamMode, localVideoUrl, isFullScreenVideo])
 
+  const resetClientTrackingBuffers = (resetCounts: boolean = true) => {
+    sendingRef.current = false
+    inFlightSinceRef.current = 0
+    frameNumberRef.current = 0
+    lastSendRef.current = 0
+    clientPanXRef.current = 0
+    clientPanYRef.current = 0
+    prevLumaRef.current = null
+    prevFlowSizeRef.current = { w: 0, h: 0 }
+    prevVideoTimeRef.current = -1
+    pendingSeqPanRef.current.clear()
+    latestResultsRef.current = []
+    animBoxesRef.current.clear()
+    if (resetCounts) {
+      setTotalCount(0)
+      setVisibleCount(0)
+      totalCountRef.current = 0
+      visibleCountRef.current = 0
+    }
+  }
+
   // ─── Video Upload & Instant Local Playback Handlers ───
   const startInstantLocalPlayback = (file: File) => {
     stopLiveCamera()
@@ -470,9 +504,9 @@ export default function HenCombTrackingPage() {
     setUploadProgress(null)
     setUploadStatusText(null)
 
-    // Reset tracking state on backend so new video count starts fresh from beginning
+    // Reset tracking state on backend for this tab so new video count starts fresh
     try {
-      fetch(`${getTrackerBaseUrl()}/reset`, { method: 'POST' }).catch(() => { })
+      fetch(`${getTrackerBaseUrl()}/reset?sid=${encodeURIComponent(clientSidRef.current)}`, { method: 'POST' }).catch(() => { })
     } catch (e) { }
 
     const blobUrl = URL.createObjectURL(file)
@@ -481,14 +515,10 @@ export default function HenCombTrackingPage() {
     setStreamMode('local_video')
     setCurrentSessionSource('UPLOADED_VIDEO')
     setCurrentVideoFilename(file.name)
-    setTotalCount(0)
-    setVisibleCount(0)
     startTimeRef.current = Date.now()
-    frameNumberRef.current = 0
-    lastSendRef.current = 0
     runningRef.current = false
-    latestResultsRef.current = []
-    animBoxesRef.current.clear()
+    resetClientTrackingBuffers(true)
+    ensureLiveWebSocket()
 
     // Silent background upload so video is also archived on server without any blocking UI
     silentBackgroundUpload(file)
@@ -498,13 +528,9 @@ export default function HenCombTrackingPage() {
     // If replayed from start (e.g. within first 0.6s), reset counts fresh from beginning
     if (videoRef.current && videoRef.current.currentTime < 0.6) {
       try {
-        fetch(`${getTrackerBaseUrl()}/reset`, { method: 'POST' }).catch(() => { })
+        fetch(`${getTrackerBaseUrl()}/reset?sid=${encodeURIComponent(clientSidRef.current)}`, { method: 'POST' }).catch(() => { })
       } catch (e) { }
-      setTotalCount(0)
-      setVisibleCount(0)
-      frameNumberRef.current = 0
-      latestResultsRef.current = []
-      animBoxesRef.current.clear()
+      resetClientTrackingBuffers(true)
     }
   }
 
@@ -517,6 +543,7 @@ export default function HenCombTrackingPage() {
       overlayRef.current.width = overlayRef.current.clientWidth
       overlayRef.current.height = overlayRef.current.clientHeight
     }
+    ensureLiveWebSocket()
     if (!runningRef.current && video.videoWidth > 0) {
       runningRef.current = true
       startLoop()
@@ -529,13 +556,9 @@ export default function HenCombTrackingPage() {
     if (videoRef.current) {
       if (videoRef.current.currentTime < 0.6) {
         try {
-          fetch(`${getTrackerBaseUrl()}/reset`, { method: 'POST' }).catch(() => { })
+          fetch(`${getTrackerBaseUrl()}/reset?sid=${encodeURIComponent(clientSidRef.current)}`, { method: 'POST' }).catch(() => { })
         } catch (e) { }
-        setTotalCount(0)
-        setVisibleCount(0)
-        frameNumberRef.current = 0
-        latestResultsRef.current = []
-        animBoxesRef.current.clear()
+        resetClientTrackingBuffers(true)
       }
       sendLiveFrame(frameNumberRef.current + 1)
     }
@@ -799,11 +822,13 @@ export default function HenCombTrackingPage() {
     autoSavedRunKeyRef.current = null
     setLiveAnnotatedFrame(null)
     startTimeRef.current = Date.now()
+    resetClientTrackingBuffers(true)
 
     try {
       try {
         await fetch(`${getTrackerBaseUrl()}/reset?sid=${encodeURIComponent(clientSidRef.current)}`, { method: 'POST' })
       } catch (e) { }
+      ensureLiveWebSocket()
 
       const stream = await getBackCameraStream(targetFacing)
       streamRef.current = stream
@@ -845,6 +870,10 @@ export default function HenCombTrackingPage() {
       streamRef.current = null
     }
     runningRef.current = false
+    sendingRef.current = false
+    inFlightSinceRef.current = 0
+    prevLumaRef.current = null
+    pendingSeqPanRef.current.clear()
     try {
       const stream = await getBackCameraStream(nextFacing)
       streamRef.current = stream
@@ -852,7 +881,9 @@ export default function HenCombTrackingPage() {
         videoRef.current.srcObject = stream
         await videoRef.current.play().catch(e => console.warn(e))
         runningRef.current = true
+        ensureLiveWebSocket()
         startLoop()
+        sendLiveFrame(frameNumberRef.current + 1)
       }
     } catch (e: any) {
       setErrorMsg('Flip camera failed: ' + e.message)
@@ -870,11 +901,17 @@ export default function HenCombTrackingPage() {
     setIsRecording(false)
     setRecordingDuration(0)
 
+    if (wsRef.current) {
+      try { wsRef.current.close() } catch (e) { }
+      wsRef.current = null
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach(t => t.stop())
       streamRef.current = null
     }
     runningRef.current = false
+    sendingRef.current = false
+    inFlightSinceRef.current = 0
     if (animationIdRef.current) {
       cancelAnimationFrame(animationIdRef.current)
       animationIdRef.current = null
@@ -885,6 +922,10 @@ export default function HenCombTrackingPage() {
     }
     latestResultsRef.current = []
     animBoxesRef.current.clear()
+    pendingSeqPanRef.current.clear()
+    prevLumaRef.current = null
+    clientPanXRef.current = 0
+    clientPanYRef.current = 0
     frameNumberRef.current = 0
     setLiveAnnotatedFrame(null)
   }
@@ -975,6 +1016,203 @@ export default function HenCombTrackingPage() {
     } catch (e) { }
   }
 
+  const getTrackerWsUrl = (sid: string) => {
+    const base = getTrackerBaseUrl().replace(/\/+$/, '')
+    const qs = `?sid=${encodeURIComponent(sid)}`
+    if (base.startsWith('http://') || base.startsWith('https://')) {
+      return `${base.replace(/^http/i, 'ws')}/ws_live${qs}`
+    }
+    const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+    return `${wsProto}//${window.location.host}${base.startsWith('/') ? '' : '/'}${base}/ws_live${qs}`
+  }
+
+  const ensureLiveWebSocket = () => {
+    try {
+      const existing = wsRef.current
+      if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
+        return existing
+      }
+      const ws = new WebSocket(getTrackerWsUrl(clientSidRef.current))
+      ws.binaryType = 'arraybuffer'
+      ws.onmessage = (evt) => {
+        sendingRef.current = false
+        inFlightSinceRef.current = 0
+        try {
+          const data = JSON.parse(evt.data)
+          if (data && data.success) {
+            const seq = Number(data.seq_id || 0)
+            const snap = pendingSeqPanRef.current.get(seq)
+            for (const k of Array.from(pendingSeqPanRef.current.keys())) {
+              if (k <= seq || (Date.now() - (pendingSeqPanRef.current.get(k)?.ts || 0)) > 10000) {
+                pendingSeqPanRef.current.delete(k)
+              }
+            }
+            const lagDx = snap ? (clientPanXRef.current - snap.panX) : 0
+            const lagDy = snap ? (clientPanYRef.current - snap.panY) : 0
+            updateResults(data, lagDx, lagDy)
+          }
+        } catch { }
+      }
+      ws.onerror = () => {
+        sendingRef.current = false
+        inFlightSinceRef.current = 0
+      }
+      ws.onclose = () => {
+        if (wsRef.current === ws) {
+          wsRef.current = null
+        }
+        sendingRef.current = false
+        inFlightSinceRef.current = 0
+      }
+      wsRef.current = ws
+      return ws
+    } catch {
+      return null
+    }
+  }
+
+  const computeClientFlowStep = (video: HTMLVideoElement): { dx: number; dy: number } => {
+    const now = performance.now()
+    if (now - lastFlowTickRef.current < 26) return { dx: 0, dy: 0 }
+    const vTime = Number(video.currentTime || 0)
+    // Skip redundant flow computation on paused/same video frame during recorded playback
+    if (streamMode === 'local_video' && vTime > 0 && vTime === prevVideoTimeRef.current) return { dx: 0, dy: 0 }
+    lastFlowTickRef.current = now
+    prevVideoTimeRef.current = vTime
+
+    const vw = video.videoWidth
+    const vh = video.videoHeight
+    if (!vw || !vh) return { dx: 0, dy: 0 }
+
+    const fw = 128
+    const fh = Math.max(48, Math.min(128, Math.round((fw * vh) / vw)))
+    if (!flowCanvasRef.current) {
+      flowCanvasRef.current = document.createElement('canvas')
+    }
+    const fc = flowCanvasRef.current
+    if (fc.width !== fw || fc.height !== fh) {
+      fc.width = fw
+      fc.height = fh
+      prevLumaRef.current = null
+    }
+    const fctx = fc.getContext('2d', { willReadFrequently: true } as any) as CanvasRenderingContext2D | null
+    if (!fctx) return { dx: 0, dy: 0 }
+    fctx.drawImage(video, 0, 0, fw, fh)
+    const imgData = fctx.getImageData(0, 0, fw, fh).data
+    const luma = new Uint8Array(fw * fh)
+    let minL = 255
+    let maxL = 0
+    for (let i = 0, p = 0; i < luma.length; i++, p += 4) {
+      const v = imgData[p + 1]
+      luma[i] = v
+      if (v < minL) minL = v
+      if (v > maxL) maxL = v
+    }
+
+    // Blank / covered lens -> do not accumulate random optical flow
+    if (maxL - minL < 22) {
+      prevLumaRef.current = luma
+      prevFlowSizeRef.current = { w: fw, h: fh }
+      return { dx: 0, dy: 0 }
+    }
+
+    const prev = prevLumaRef.current
+    if (!prev || prevFlowSizeRef.current.w !== fw || prevFlowSizeRef.current.h !== fh) {
+      prevLumaRef.current = luma
+      prevFlowSizeRef.current = { w: fw, h: fh }
+      return { dx: 0, dy: 0 }
+    }
+
+    const HALF = 4
+    const MAX_X = 9
+    const MAX_Y = 6
+    const patchDxs: number[] = []
+    const patchDys: number[] = []
+
+    const sadAt = (cx: number, cy: number, dx: number, dy: number): number => {
+      let s = 0
+      for (let py = -HALF; py <= HALF; py += 2) {
+        const y0 = (cy + py) * fw
+        const y1 = (cy + py + dy) * fw
+        for (let px = -HALF; px <= HALF; px += 2) {
+          s += Math.abs(prev[y0 + (cx + px)] - luma[y1 + (cx + px + dx)])
+        }
+      }
+      return s
+    }
+
+    for (const gy of [0.28, 0.70]) {
+      for (const gx of [0.22, 0.50, 0.78]) {
+        const cx = Math.round(fw * gx)
+        const cy = Math.round(fh * gy)
+        if (cx - HALF - MAX_X < 0 || cx + HALF + MAX_X >= fw || cy - HALF - MAX_Y < 0 || cy + HALF + MAX_Y >= fh) {
+          continue
+        }
+        const zeroSad = sadAt(cx, cy, 0, 0)
+        let bestSad = zeroSad
+        let bestDx = 0
+        let bestDy = 0
+        // Coarse search (step 2), then fine 1px refinement
+        for (let dy = -MAX_Y; dy <= MAX_Y; dy += 2) {
+          for (let dx = -MAX_X; dx <= MAX_X; dx += 2) {
+            const s = sadAt(cx, cy, dx, dy)
+            if (s < bestSad) {
+              bestSad = s
+              bestDx = dx
+              bestDy = dy
+            }
+          }
+        }
+        for (let dy = bestDy - 1; dy <= bestDy + 1; dy++) {
+          for (let dx = bestDx - 1; dx <= bestDx + 1; dx++) {
+            if (Math.abs(dx) > MAX_X || Math.abs(dy) > MAX_Y) continue
+            const s = sadAt(cx, cy, dx, dy)
+            if (s < bestSad) {
+              bestSad = s
+              bestDx = dx
+              bestDy = dy
+            }
+          }
+        }
+        if (bestSad < 25 * 14 && (bestDx !== 0 || bestDy !== 0 ? bestSad < zeroSad * 0.84 : true)) {
+          patchDxs.push(bestDx)
+          patchDys.push(bestDy)
+        }
+      }
+    }
+
+    prevLumaRef.current = luma
+    prevFlowSizeRef.current = { w: fw, h: fh }
+    if (patchDxs.length < 3) return { dx: 0, dy: 0 }
+
+    patchDxs.sort((a, b) => a - b)
+    patchDys.sort((a, b) => a - b)
+    const medDx = patchDxs[Math.floor(patchDxs.length / 2)]
+    const medDy = patchDys[Math.floor(patchDys.length / 2)]
+    let stepDx = medDx / fw
+    let stepDy = medDy / fh
+    if (Math.abs(stepDx) < 0.004) stepDx = 0
+    if (Math.abs(stepDy) < 0.004) stepDy = 0
+    if (Math.abs(stepDx) > 0.09 || Math.abs(stepDy) > 0.09) return { dx: 0, dy: 0 }
+
+    if (stepDx !== 0 || stepDy !== 0) {
+      clientPanXRef.current += stepDx
+      clientPanYRef.current += stepDy
+      const cur = latestResultsRef.current
+      if (cur && cur.length > 0) {
+        for (const item of cur) {
+          if (item.normBox && item.normBox.length >= 4) {
+            item.normBox[0] += stepDx
+            item.normBox[1] += stepDy
+            item.normBox[2] += stepDx
+            item.normBox[3] += stepDy
+          }
+        }
+      }
+    }
+    return { dx: stepDx, dy: stepDy }
+  }
+
   const startLoop = () => {
     if (animationIdRef.current) cancelAnimationFrame(animationIdRef.current)
 
@@ -984,6 +1222,11 @@ export default function HenCombTrackingPage() {
 
       const video = videoRef.current
       if (video && video.readyState >= 2 && !video.paused && !video.ended) {
+        // Recover cleanly if a previous frame request hung > 4.5s
+        if (sendingRef.current && inFlightSinceRef.current > 0 && (Date.now() - inFlightSinceRef.current) > 4500) {
+          sendingRef.current = false
+          inFlightSinceRef.current = 0
+        }
         if (timestamp - lastSendRef.current >= 1000 / SEND_FPS) {
           lastSendRef.current = timestamp
           frameNumberRef.current++
@@ -1003,10 +1246,11 @@ export default function HenCombTrackingPage() {
     if (sendingRef.current || !video || !video.videoWidth || !capture) return
 
     sendingRef.current = true
+    inFlightSinceRef.current = Date.now()
 
     try {
-      // Standardize capture canvas to max 640px native YOLO resolution for sharp comb detection
-      const maxDim = 640
+      // Crisp 800px capture resolution for wire/comb detail matching uploaded video parity
+      const maxDim = 800
       let cw = video.videoWidth
       let ch = video.videoHeight
       if (Math.max(cw, ch) > maxDim) {
@@ -1021,51 +1265,92 @@ export default function HenCombTrackingPage() {
       const ctx = capture.getContext('2d')
       ctx?.drawImage(video, 0, 0, cw, ch)
 
-      const blob = await new Promise<Blob | null>(resolve => capture.toBlob(resolve, 'image/jpeg', 0.80))
+      const curTime = (video && !isNaN(video.currentTime) && video.currentTime > 0) ? video.currentTime : ((Date.now() - startTimeRef.current) / 1000)
+      const sentPanX = clientPanXRef.current
+      const sentPanY = clientPanYRef.current
+      const seqId = ++wsSeqRef.current
+      pendingSeqPanRef.current.set(seqId, { panX: sentPanX, panY: sentPanY, ts: Date.now() })
+
+      const blob = await new Promise<Blob | null>(resolve => capture.toBlob(resolve, 'image/jpeg', 0.85))
       if (!blob) {
         sendingRef.current = false
+        inFlightSinceRef.current = 0
+        pendingSeqPanRef.current.delete(seqId)
         return
       }
 
-      const curTime = (video && !isNaN(video.currentTime) && video.currentTime > 0) ? video.currentTime : ((Date.now() - startTimeRef.current) / 1000)
+      // Fast persistent binary WebSocket path (zero multipart/HTTP handshake latency!)
+      const ws = wsRef.current
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        const jpgBuf = new Uint8Array(await blob.arrayBuffer())
+        const pkt = new Uint8Array(16 + jpgBuf.byteLength)
+        const dv = new DataView(pkt.buffer)
+        dv.setUint32(0, seqId, true)
+        dv.setUint32(4, frameNum, true)
+        dv.setFloat64(8, curTime, true)
+        pkt.set(jpgBuf, 16)
+        ws.send(pkt.buffer)
+        return
+      }
+
+      // Trigger background WS connect for subsequent frames and fulfill current frame immediately via HTTP POST
+      if (!ws || ws.readyState === WebSocket.CLOSED) {
+        ensureLiveWebSocket()
+      }
+
       const form = new FormData()
       form.append('frame', blob, 'frame.jpg')
       form.append('frame_number', String(frameNum))
       form.append('video_time', String(curTime))
       form.append('sid', clientSidRef.current)
 
-      const activeBackendUrl = getTrackerBaseUrl()
-      const response = await fetch(`${activeBackendUrl}/live_frame`, {
-        method: 'POST',
-        body: form
-      })
-      const data = await response.json()
-      if (data && data.success) {
-        updateResults(data)
+      const controller = new AbortController()
+      const timerId = setTimeout(() => controller.abort(), 8000)
+      try {
+        const activeBackendUrl = getTrackerBaseUrl()
+        const response = await fetch(`${activeBackendUrl}/live_frame`, {
+          method: 'POST',
+          body: form,
+          signal: controller.signal,
+        })
+        const data = await response.json()
+        if (data && data.success) {
+          const lagDx = clientPanXRef.current - sentPanX
+          const lagDy = clientPanYRef.current - sentPanY
+          updateResults(data, lagDx, lagDy)
+        }
+      } finally {
+        clearTimeout(timerId)
+        pendingSeqPanRef.current.delete(seqId)
+        sendingRef.current = false
+        inFlightSinceRef.current = 0
       }
     } catch (e) {
       console.warn('Frame detection error:', e)
-    } finally {
       sendingRef.current = false
+      inFlightSinceRef.current = 0
     }
   }
 
-  const updateResults = (data: any) => {
+  const updateResults = (data: any, lagDxNorm: number = 0, lagDyNorm: number = 0) => {
     const rawDets = data.detections || []
     const fw = Number(data.frame_width) || 1
     const fh = Number(data.frame_height) || 1
 
-    // Store normalized coordinates [0.0 - 1.0] relative to processed frame
-    // This mathematically ensures pixel-perfect alignment on any screen dimensions!
+    // Clamp excessive lag compensation so fast pan snaps stay bounded inside frame
+    const clDx = Math.max(-0.22, Math.min(0.22, lagDxNorm))
+    const clDy = Math.max(-0.18, Math.min(0.18, lagDyNorm))
+
+    // Store normalized coordinates [0.0 - 1.0] + pan-lag compensation from capture instant to current frame
     const parsedDets = rawDets.map((item: any) => {
       const b = item.box || [0, 0, 0, 0]
       return {
         ...item,
         normBox: [
-          b[0] / fw,
-          b[1] / fh,
-          b[2] / fw,
-          b[3] / fh
+          b[0] / fw + clDx,
+          b[1] / fh + clDy,
+          b[2] / fw + clDx,
+          b[3] / fh + clDy
         ]
       }
     })
@@ -1127,6 +1412,9 @@ export default function HenCombTrackingPage() {
     const overlay = overlayRef.current
     if (!video || !overlay || !video.videoWidth || !video.videoHeight) return
 
+    // Update 30 FPS client-side optical flow so boxes glide smoothly between AI updates (zero freeze!)
+    const { dx: flowDxNorm, dy: flowDyNorm } = computeClientFlowStep(video)
+
     const cw = overlay.clientWidth || window.innerWidth
     const ch = overlay.clientHeight || window.innerHeight
 
@@ -1157,6 +1445,14 @@ export default function HenCombTrackingPage() {
     const renderedH = vh * scale
     const offsetX = (cw - renderedW) / 2
     const offsetY = (ch - renderedH) / 2
+
+    if (flowDxNorm !== 0 || flowDyNorm !== 0) {
+      const fdxPx = flowDxNorm * renderedW
+      const fdyPx = flowDyNorm * renderedH
+      for (const [aid, abox] of Array.from(animBoxesRef.current.entries())) {
+        animBoxesRef.current.set(aid, [abox[0] + fdxPx, abox[1] + fdyPx, abox[2], abox[3]])
+      }
+    }
 
     // 0. DETECTION ZONE yellow border & label (matching uploaded video stream)
     const zoneX1 = offsetX + 0.01 * renderedW
@@ -1237,7 +1533,7 @@ export default function HenCombTrackingPage() {
       if (prevBox) {
         const moveDist = Math.hypot(targetX - prevBox[0], targetY - prevBox[1])
         if (moveDist < 38) {
-          const LERP = 0.50
+          const LERP = 0.72
           x = prevBox[0] + (targetX - prevBox[0]) * LERP
           y = prevBox[1] + (targetY - prevBox[1]) * LERP
           width = prevBox[2] + (targetW - prevBox[2]) * LERP
@@ -2646,13 +2942,9 @@ export default function HenCombTrackingPage() {
                         startLiveCamera(facingMode)
                       } else if (streamMode === 'local_video' && videoRef.current) {
                         try {
-                          fetch(`${getTrackerBaseUrl()}/reset`, { method: 'POST' }).catch(() => { })
+                          fetch(`${getTrackerBaseUrl()}/reset?sid=${encodeURIComponent(clientSidRef.current)}`, { method: 'POST' }).catch(() => { })
                         } catch (e) { }
-                        setTotalCount(0)
-                        setVisibleCount(0)
-                        frameNumberRef.current = 0
-                        latestResultsRef.current = []
-                        animBoxesRef.current.clear()
+                        resetClientTrackingBuffers(true)
                         videoRef.current.currentTime = 0
                         videoRef.current.play().catch(() => { })
                       } else if (streamUrl) {

@@ -73,7 +73,7 @@ class OpticalHenTracker:
         if in_w <= 0 or in_h <= 0:
             return {"success": False, "error": "Invalid frame dimensions"}
 
-        # Match uploaded-video normalized coordinate space (max dimension = 640px)
+        # Standardized 640px coordinate space for tracking while preserving crisp <=960px input for AI comb detection
         max_dim = max(in_w, in_h)
         if max_dim != 640:
             scale = 640.0 / float(max_dim)
@@ -83,6 +83,15 @@ class OpticalHenTracker:
         else:
             fw, fh = in_w, in_h
             display = frame
+
+        ai_frame_in = frame
+        if max_dim > 960:
+            ai_s = 960.0 / float(max_dim)
+            ai_frame_in = cv2.resize(
+                frame,
+                (max(160, int(round(in_w * ai_s)) // 2 * 2), max(160, int(round(in_h * ai_s)) // 2 * 2)),
+                interpolation=cv2.INTER_LINEAR,
+            )
 
         gray = cv2.cvtColor(display, cv2.COLOR_BGR2GRAY)
 
@@ -100,12 +109,12 @@ class OpticalHenTracker:
             self.total_inference_count += 1
             f_idx = self.total_inference_count
 
-            # 1. Global camera pan & Lucas-Kanade Optical Flow propagation with blackout/occlusion guard
+            # 1. Global camera pan & Lucas-Kanade Optical Flow propagation with live-camera pan tolerance
             cam_dx, cam_dy = 0.0, 0.0
             valid_pan = False
             if self.prev_gray is not None and self.prev_size == (fw, fh):
                 cam_dx, cam_dy, valid_pan, self.pan_pts = estimate_background_pan(
-                    self.prev_gray, gray, self.pan_pts
+                    self.prev_gray, gray, self.pan_pts, max_shift=150.0, win_size=27, max_level=4
                 )
                 if valid_pan:
                     self.cum_pan_x += cam_dx
@@ -146,15 +155,15 @@ class OpticalHenTracker:
                         gray,
                         pts_in_arr,
                         None,
-                        winSize=(21, 21),
-                        maxLevel=3,
-                        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 0.03),
+                        winSize=(27, 27),
+                        maxLevel=4,
+                        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 15, 0.03),
                     )
                     for i, (kind, key_id) in enumerate(pt_map):
                         if status[i][0] == 1:
                             dx = float(pts_out[i][0][0] - pts_in_arr[i][0][0])
                             dy = float(pts_out[i][0][1] - pts_in_arr[i][0][1])
-                            if abs(dx) <= 65.0 and abs(dy) <= 65.0:
+                            if abs(dx) <= 150.0 and abs(dy) <= 120.0:
                                 if kind == "hen":
                                     hen_shifts[key_id].append((dx, dy))
                                 else:
@@ -222,9 +231,9 @@ class OpticalHenTracker:
             self.prev_gray = gray
             self.prev_size = (fw, fh)
 
-            # 2. Exact same high-precision comb extractor as uploaded video (imgsz=416 + Hybrid Crimson Rescue)
+            # 2. High-precision comb extractor from crisp camera input (uploaded-video parity + Hybrid Crimson Rescue)
             fresh = extract_combs(
-                display,
+                ai_frame_in,
                 self.model,
                 conf_thresh=0.045,
                 imgsz=416,
@@ -285,8 +294,8 @@ class OpticalHenTracker:
                 matched_dets = set()
                 used_hens = set()
                 cands = []
-                stage1_dist = min(68.0, 48.0 + pan_step_mag * 0.45)
-                stage1_wide = min(82.0, 60.0 + pan_step_mag * 0.55)
+                stage1_dist = min(115.0, 50.0 + pan_step_mag * 0.55)
+                stage1_wide = min(130.0, 62.0 + pan_step_mag * 0.65)
 
                 for d_idx, d in enumerate(fresh):
                     dcx, dcy = d["center"]
@@ -366,8 +375,8 @@ class OpticalHenTracker:
                     det_px = int(d.get("comb_px", 0))
                     if not is_in_zone(dcx, dcy):
                         continue
-                    border_x = 5 if (det_conf >= 0.25 and det_px >= 1100) else 8
-                    border_y = 6 if (det_conf >= 0.25 and det_px >= 1100) else 10
+                    border_x = 4 if (det_conf >= 0.20 and det_px >= 900) else 7
+                    border_y = 5 if (det_conf >= 0.20 and det_px >= 900) else 9
                     if not (border_x <= dcx <= fw - border_x and border_y <= dcy <= fh - border_y):
                         continue
 
@@ -446,7 +455,7 @@ class OpticalHenTracker:
                         "anchors": rec.get("anchors", []),
                     }
 
-                tent_rad = min(88.0, 40.0 + pan_step_mag * 0.55)
+                tent_rad = min(125.0, 46.0 + pan_step_mag * 0.65)
                 for d_idx in reid_candidate_indices:
                     if d_idx in reclaimed_det_set:
                         continue
@@ -454,10 +463,11 @@ class OpticalHenTracker:
                     dcx, dcy = d["center"]
                     det_conf = float(d.get("conf", 0.0))
                     det_px = int(d.get("comb_px", 0))
-                    is_strong_comb = (det_conf != 0.55 and (
-                        (det_conf >= 0.48 and det_px >= 850)
-                        or (det_conf >= 0.42 and 12 <= dcx <= fw - 12 and 10 <= dcy <= fh - 10)
-                    ))
+                    in_interior = (12 <= dcx <= fw - 12 and 10 <= dcy <= fh - 10)
+                    is_strong_comb = (
+                        (det_conf != 0.55 and ((det_conf >= 0.45 and det_px >= 650) or (det_conf >= 0.26 and det_px >= 400 and in_interior)))
+                        or (det_conf == 0.55 and self.poultry_confirmed and det_px >= 850 and in_interior)
+                    )
 
                     if is_strong_comb:
                         hid_new = self.next_hen_number

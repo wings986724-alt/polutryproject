@@ -118,6 +118,46 @@ def live_frame(
     result = tracker.process_live_frame(img, frame_number, video_time)
     return result
 
+
+@router.websocket("/ws_live")
+async def ws_live_frame(websocket: WebSocket, sid: Optional[str] = Query(None)):
+    """
+    Persistent low-latency binary WebSocket endpoint for live camera comb detection.
+    Packet format: [uint32 LE seq_id][uint32 LE frame_number][float64 LE video_time][JPEG bytes]
+    (or raw JPEG bytes directly without header as fallback).
+    """
+    import struct
+    await websocket.accept()
+    tracker = _get_live_tracker(sid)
+    try:
+        while True:
+            data = await websocket.receive_bytes()
+            if not data:
+                continue
+            seq_id = 0
+            frame_number = 0
+            video_time = 0.0
+            jpg_bytes = data
+            # Check for 16-byte LE binary header before JPEG SOI (0xFF 0xD8)
+            if len(data) > 18 and not (data[0] == 0xFF and data[1] == 0xD8):
+                seq_id, frame_number, video_time = struct.unpack("<IId", data[:16])
+                jpg_bytes = data[16:]
+            np_arr = np.frombuffer(jpg_bytes, np.uint8)
+            img = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
+            if img is None:
+                await websocket.send_json({"success": False, "error": "Cannot decode frame", "seq_id": seq_id})
+                continue
+            result = await asyncio.to_thread(tracker.process_live_frame, img, frame_number, video_time)
+            result["seq_id"] = seq_id
+            await websocket.send_json(result)
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        try:
+            await websocket.close()
+        except Exception:
+            pass
+
 @router.post("/reset")
 def reset_tracking(sid: Optional[str] = Query(None)):
     global global_live_tracker

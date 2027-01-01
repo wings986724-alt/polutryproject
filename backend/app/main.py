@@ -170,8 +170,8 @@ async def api_version():
     return {
         "status": "healthy",
         "version": settings.APP_VERSION,
-        "build": "world_reid_tracking_v24",
-        "deploy_time": "2027-01-01T12:15:00+05:30",
+        "build": "live_camera_smooth_sync_v25",
+        "deploy_time": "2027-01-01T13:55:00+05:30",
     }
 
 
