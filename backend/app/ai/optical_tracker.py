@@ -5,6 +5,12 @@ import cv2
 import numpy as np
 
 from app.ai.comb_detector import extract_combs, compute_iou, check_comb_overlap, is_same_comb_lobe
+from app.ai.world_reid import (
+    estimate_background_pan,
+    comb_red_evidence,
+    snapshot_neighbor_anchors,
+    WorldLocationRegistry,
+)
 
 
 class OpticalHenTracker:
@@ -12,8 +18,9 @@ class OpticalHenTracker:
     Live camera hen-comb tracker aligned with the uploaded-video pipeline (flask_app.py):
     - Standardized 640px working frame geometry
     - Multi-point Lucas-Kanade optical flow pan compensation across hens, tentative tracks, and Re-ID memory
+    - Persistent session-wide world-location + neighbor-anchor Re-ID (zero re-counting after hide/pan-back)
     - Biological HSV + Hybrid Crimson Comb Rescue fallback once poultry is confirmed
-    - Adaptive comb-span matching, anti-reboxing, strong-comb promotion, and retired_hens Re-ID
+    - Deferred render-time sequential numbering 1..n (zero gaps)
     """
 
     def __init__(self, model_path=None):
@@ -41,6 +48,7 @@ class OpticalHenTracker:
             self.hens = {}
             self.tentative_hens = {}
             self.retired_hens = {}
+            self.world_reid = WorldLocationRegistry(max_entries=500)
             self.next_hen_number = 1
             self.next_display_id = 1
             self.next_tentative_id = 1
@@ -52,6 +60,11 @@ class OpticalHenTracker:
             self.poultry_confirmed = False
             self.prev_gray = None
             self.prev_size = None
+            self.cum_pan_x = 0.0
+            self.cum_pan_y = 0.0
+            self.pan_pts = None
+            self.ai_pan_dx = 0.0
+            self.ai_pan_dy = 0.0
             self.ai_fps = 30.0
 
     def process_live_frame(self, frame, frame_number, video_time):
@@ -87,14 +100,19 @@ class OpticalHenTracker:
             self.total_inference_count += 1
             f_idx = self.total_inference_count
 
-            # 1. Multi-point Lucas-Kanade Optical Flow pan compensation between live captures
+            # 1. Global camera pan & Lucas-Kanade Optical Flow propagation with blackout/occlusion guard
             cam_dx, cam_dy = 0.0, 0.0
+            valid_pan = False
             if self.prev_gray is not None and self.prev_size == (fw, fh):
-                pan_grid_pts = [
-                    [fw * gx, fh * gy]
-                    for gy in (0.25, 0.50, 0.75)
-                    for gx in (0.20, 0.40, 0.60, 0.80)
-                ]
+                cam_dx, cam_dy, valid_pan, self.pan_pts = estimate_background_pan(
+                    self.prev_gray, gray, self.pan_pts
+                )
+                if valid_pan:
+                    self.cum_pan_x += cam_dx
+                    self.cum_pan_y += cam_dy
+                    self.ai_pan_dx += cam_dx
+                    self.ai_pan_dy += cam_dy
+
                 active_ids = [hid for hid, h in self.hens.items() if h["lost"] <= 15]
                 tent_ids = list(self.tentative_hens.keys())
                 hen_shifts = {hid: [] for hid in active_ids}
@@ -102,9 +120,6 @@ class OpticalHenTracker:
                 pts_in = []
                 pt_map = []
 
-                for gx, gy in pan_grid_pts:
-                    pts_in.append([[gx, gy]])
-                    pt_map.append(("pan", 0))
                 for hid in active_ids:
                     cx, cy = self.hens[hid]["center"]
                     bw_box = self.hens[hid]["box"][2] - self.hens[hid]["box"][0]
@@ -124,7 +139,7 @@ class OpticalHenTracker:
                     pts_in.append([[tcx, tcy]])
                     pt_map.append(("tent", tid))
 
-                if pts_in:
+                if pts_in and float(np.std(gray)) >= 12.0 and float(np.std(self.prev_gray)) >= 12.0:
                     pts_in_arr = np.array(pts_in, dtype=np.float32)
                     pts_out, status, _ = cv2.calcOpticalFlowPyrLK(
                         self.prev_gray,
@@ -135,71 +150,74 @@ class OpticalHenTracker:
                         maxLevel=3,
                         criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 0.03),
                     )
-                    pan_dxs, pan_dys = [], []
                     for i, (kind, key_id) in enumerate(pt_map):
                         if status[i][0] == 1:
                             dx = float(pts_out[i][0][0] - pts_in_arr[i][0][0])
                             dy = float(pts_out[i][0][1] - pts_in_arr[i][0][1])
                             if abs(dx) <= 65.0 and abs(dy) <= 65.0:
-                                if kind == "pan":
-                                    pan_dxs.append(dx)
-                                    pan_dys.append(dy)
-                                elif kind == "hen":
+                                if kind == "hen":
                                     hen_shifts[key_id].append((dx, dy))
                                 else:
                                     tent_shifts[key_id].append((dx, dy))
 
-                    if pan_dxs:
-                        cam_dx = float(np.median(pan_dxs))
-                        cam_dy = float(np.median(pan_dys))
-
-                    pan_mag = math.hypot(cam_dx, cam_dy)
-                    for hid, shifts in hen_shifts.items():
-                        if shifts:
-                            mdx = float(np.median([s[0] for s in shifts]))
-                            mdy = float(np.median([s[1] for s in shifts]))
-                            if pan_mag >= 0.4 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(3.8, pan_mag * 0.65):
-                                mdx, mdy = cam_dx, cam_dy
-                        elif abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1:
+                pan_mag = math.hypot(cam_dx, cam_dy)
+                for hid, shifts in hen_shifts.items():
+                    if shifts and valid_pan:
+                        mdx = float(np.median([s[0] for s in shifts]))
+                        mdy = float(np.median([s[1] for s in shifts]))
+                        if pan_mag >= 0.4 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(3.8, pan_mag * 0.65):
                             mdx, mdy = cam_dx, cam_dy
-                        else:
-                            continue
-                        b = self.hens[hid]["box"]
-                        self.hens[hid]["box"] = [b[0] + mdx, b[1] + mdy, b[2] + mdx, b[3] + mdy]
-                        self.hens[hid]["center"] = (
-                            (self.hens[hid]["box"][0] + self.hens[hid]["box"][2]) / 2.0,
-                            (self.hens[hid]["box"][1] + self.hens[hid]["box"][3]) / 2.0,
-                        )
+                    elif valid_pan and (abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1):
+                        mdx, mdy = cam_dx, cam_dy
+                    else:
+                        continue
+                    b = self.hens[hid]["box"]
+                    new_box = [b[0] + mdx, b[1] + mdy, b[2] + mdx, b[3] + mdy]
+                    ncx = (new_box[0] + new_box[2]) / 2.0
+                    ncy = (new_box[1] + new_box[3]) / 2.0
+                    # Prevent unconfirmed LK points from walking across hens/tiers
+                    awx = self.hens[hid].get("ai_wx")
+                    awy = self.hens[hid].get("ai_wy")
+                    if awx is not None and awy is not None:
+                        ref_x = awx + self.cum_pan_x
+                        ref_y = awy + self.cum_pan_y
+                        wdrift = math.hypot(ncx - ref_x, ncy - ref_y)
+                        if wdrift > 46.0:
+                            s_clamp = 46.0 / wdrift
+                            cl_cx = ref_x + (ncx - ref_x) * s_clamp
+                            cl_cy = ref_y + (ncy - ref_y) * s_clamp
+                            hw_b = (new_box[2] - new_box[0]) / 2.0
+                            hh_b = (new_box[3] - new_box[1]) / 2.0
+                            new_box = [cl_cx - hw_b, cl_cy - hh_b, cl_cx + hw_b, cl_cy + hh_b]
+                            ncx, ncy = cl_cx, cl_cy
+                    self.hens[hid]["box"] = new_box
+                    self.hens[hid]["center"] = (ncx, ncy)
 
-                    for tid, shifts in tent_shifts.items():
-                        if shifts:
-                            mdx, mdy = shifts[0]
-                            if pan_mag >= 0.4 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(3.8, pan_mag * 0.65):
-                                mdx, mdy = cam_dx, cam_dy
-                        elif abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1:
+                for tid, shifts in tent_shifts.items():
+                    if shifts and valid_pan:
+                        mdx, mdy = shifts[0]
+                        if pan_mag >= 0.4 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(3.8, pan_mag * 0.65):
                             mdx, mdy = cam_dx, cam_dy
-                        else:
-                            continue
-                        tb = self.tentative_hens[tid]["box"]
-                        self.tentative_hens[tid]["box"] = [tb[0] + mdx, tb[1] + mdy, tb[2] + mdx, tb[3] + mdy]
-                        self.tentative_hens[tid]["center"] = (
-                            (self.tentative_hens[tid]["box"][0] + self.tentative_hens[tid]["box"][2]) / 2.0,
-                            (self.tentative_hens[tid]["box"][1] + self.tentative_hens[tid]["box"][3]) / 2.0,
-                        )
+                    elif valid_pan and (abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1):
+                        mdx, mdy = cam_dx, cam_dy
+                    else:
+                        continue
+                    tb = self.tentative_hens[tid]["box"]
+                    self.tentative_hens[tid]["box"] = [tb[0] + mdx, tb[1] + mdy, tb[2] + mdx, tb[3] + mdy]
+                    self.tentative_hens[tid]["center"] = (
+                        (self.tentative_hens[tid]["box"][0] + self.tentative_hens[tid]["box"][2]) / 2.0,
+                        (self.tentative_hens[tid]["box"][1] + self.tentative_hens[tid]["box"][3]) / 2.0,
+                    )
 
-                    if abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1:
-                        # Keep temporarily occluded hens (lost > 7) moving with camera pan instead of freezing behind
-                        for hid, h_info in self.hens.items():
-                            if hid not in hen_shifts:
-                                hb = h_info["box"]
-                                h_info["box"] = [hb[0] + cam_dx, hb[1] + cam_dy, hb[2] + cam_dx, hb[3] + cam_dy]
-                                h_info["center"] = (
-                                    (h_info["box"][0] + h_info["box"][2]) / 2.0,
-                                    (h_info["box"][1] + h_info["box"][3]) / 2.0,
-                                )
-                        for r_info in self.retired_hens.values():
-                            rcx, rcy = r_info["center"]
-                            r_info["center"] = (rcx + cam_dx, rcy + cam_dy)
+                if valid_pan and (abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1):
+                    for hid, h_info in self.hens.items():
+                        if hid not in hen_shifts:
+                            hb = h_info["box"]
+                            h_info["box"] = [hb[0] + cam_dx, hb[1] + cam_dy, hb[2] + cam_dx, hb[3] + cam_dy]
+                            h_info["center"] = (
+                                (h_info["box"][0] + h_info["box"][2]) / 2.0,
+                                (h_info["box"][1] + h_info["box"][3]) / 2.0,
+                            )
 
             self.prev_gray = gray
             self.prev_size = (fw, fh)
@@ -217,8 +235,9 @@ class OpticalHenTracker:
             if any(float(d.get("conf", 0.0)) != 0.55 for d in fresh):
                 self.poultry_confirmed = True
 
-            # Instant Frame 0 seeding when tracker starts cleanly (mirrors flask_app.py Frame 0)
-            if self.next_hen_number == 1 and not self.hens and fresh:
+            # Instant Frame 0 seeding when tracker starts cleanly (deferred display_id at render step -> zero gaps)
+            pan_step_mag = math.hypot(self.ai_pan_dx, self.ai_pan_dy)
+            if self.next_hen_number == 1 and not self.hens and not self.world_reid.archived and fresh:
                 init_in_zone = [
                     d for d in fresh
                     if is_in_zone(d["center"][0], d["center"][1])
@@ -242,23 +261,32 @@ class OpticalHenTracker:
                 for d in dedup_init:
                     hid = self.next_hen_number
                     self.next_hen_number += 1
-                    disp_id = self.next_display_id
-                    self.next_display_id += 1
+                    dcx, dcy = d["center"]
                     self.hens[hid] = {
                         "box": list(d["box"]),
-                        "center": tuple(d["center"]),
+                        "center": (dcx, dcy),
                         "lost": 0,
                         "last_seen_fidx": f_idx,
                         "hits": 3,
                         "comb_px": int(d.get("comb_px", 0)),
                         "conf": float(d.get("conf", 0.85)),
-                        "display_id": disp_id,
+                        "display_id": None,
+                        "ai_wx": dcx - self.cum_pan_x,
+                        "ai_wy": dcy - self.cum_pan_y,
+                        "ai_last_cx": dcx,
+                        "ai_last_cy": dcy,
+                        "ai_last_pan_x": self.cum_pan_x,
+                        "ai_last_pan_y": self.cum_pan_y,
+                        "render_suppressed": False,
+                        "anchors": [],
                     }
             else:
-                # Stage 1: Match candidates against active hens with adaptive comb-span matching
+                # Stage 1: Match candidates against active hens with pan-adaptive & world-anchored matching
                 matched_dets = set()
                 used_hens = set()
                 cands = []
+                stage1_dist = min(68.0, 48.0 + pan_step_mag * 0.45)
+                stage1_wide = min(82.0, 60.0 + pan_step_mag * 0.55)
 
                 for d_idx, d in enumerate(fresh):
                     dcx, dcy = d["center"]
@@ -273,7 +301,7 @@ class OpticalHenTracker:
                         dx = abs(dcx - hx)
                         dy = abs(dcy - hy)
                         same_large_comb = (max_px >= 4800 and dx <= 70.0 and dy <= 82.0) or (max_px >= 2400 and dx <= 42.0 and dy <= 42.0)
-                        if is_ov or same_large_comb or dist <= 64.0 or (dist <= 82.0 and (iou >= 0.05 or max_px >= 2400)):
+                        if is_ov or same_large_comb or dist <= stage1_dist or (dist <= stage1_wide and (iou >= 0.05 or max_px >= 2400)):
                             cost = (1.0 - iou) * 0.35 + (dist / 85.0) * 0.65
                             cands.append((cost, d_idx, hid))
 
@@ -292,22 +320,35 @@ class OpticalHenTracker:
                         0.85 * nb[2] + 0.15 * ob[2],
                         0.85 * nb[3] + 0.15 * ob[3],
                     ]
-                    self.hens[hid]["center"] = (
-                        (self.hens[hid]["box"][0] + self.hens[hid]["box"][2]) / 2.0,
-                        (self.hens[hid]["box"][1] + self.hens[hid]["box"][3]) / 2.0,
-                    )
+                    ncx = (self.hens[hid]["box"][0] + self.hens[hid]["box"][2]) / 2.0
+                    ncy = (self.hens[hid]["box"][1] + self.hens[hid]["box"][3]) / 2.0
+                    self.hens[hid]["center"] = (ncx, ncy)
                     self.hens[hid]["lost"] = 0
+                    self.hens[hid]["render_suppressed"] = False
                     self.hens[hid]["last_seen_fidx"] = f_idx
                     self.hens[hid]["hits"] = self.hens[hid].get("hits", 0) + 1
                     self.hens[hid]["conf"] = float(d.get("conf", self.hens[hid].get("conf", 0.85)))
+                    self.hens[hid]["ai_wx"] = d["center"][0] - self.cum_pan_x
+                    self.hens[hid]["ai_wy"] = d["center"][1] - self.cum_pan_y
+                    self.hens[hid]["ai_last_cx"] = float(d["center"][0])
+                    self.hens[hid]["ai_last_cy"] = float(d["center"][1])
+                    self.hens[hid]["ai_last_pan_x"] = self.cum_pan_x
+                    self.hens[hid]["ai_last_pan_y"] = self.cum_pan_y
                     if int(d.get("comb_px", 0)) > int(self.hens[hid].get("comb_px", 0)):
                         self.hens[hid]["comb_px"] = int(d.get("comb_px", 0))
+                    self.world_reid.pop_by_display_id(self.hens[hid].get("display_id"))
 
                 for hid in self.hens:
                     if hid not in used_hens:
                         self.hens[hid]["lost"] += 1
+                        # Check whether LK box drifted off red comb onto feathers/wire
+                        if self.hens[hid]["lost"] >= 2:
+                            red_px, _ = comb_red_evidence(display, self.hens[hid]["box"], expand_px=8)
+                            if red_px < 10:
+                                self.hens[hid]["render_suppressed"] = True
+                                self.hens[hid]["lost"] += 2
 
-                # Stage 2: Register new hens in spatial order with anti-reboxing + Re-ID
+                # Stage 2: Re-attach local active hens, Re-ID via persistent WorldLocationRegistry, then tentative/new
                 updated_tentative = set()
                 fresh_indices = list(range(len(fresh)))
                 if fw < fh:
@@ -315,14 +356,19 @@ class OpticalHenTracker:
                 else:
                     fresh_indices.sort(key=lambda idx: fresh[idx]["center"][0])
 
+                reid_candidate_indices = []
                 for d_idx in fresh_indices:
                     if d_idx in matched_dets:
                         continue
                     d = fresh[d_idx]
                     dcx, dcy = d["center"]
+                    det_conf = float(d.get("conf", 0.0))
+                    det_px = int(d.get("comb_px", 0))
                     if not is_in_zone(dcx, dcy):
                         continue
-                    if not (8 <= dcx <= fw - 8 and 10 <= dcy <= fh - 10):
+                    border_x = 5 if (det_conf >= 0.25 and det_px >= 1100) else 8
+                    border_y = 6 if (det_conf >= 0.25 and det_px >= 1100) else 10
+                    if not (border_x <= dcx <= fw - border_x and border_y <= dcy <= fh - border_y):
                         continue
 
                     matched_existing = None
@@ -331,13 +377,13 @@ class OpticalHenTracker:
                         if h["lost"] <= 15:
                             dx = abs(dcx - h["center"][0])
                             dy = abs(dcy - h["center"][1])
-                            same_lobe = is_same_comb_lobe(d["center"], h["center"], d.get("comb_px", 0), h.get("comb_px", 0), both_yolo=False)
+                            same_lobe = is_same_comb_lobe(d["center"], h["center"], det_px, h.get("comb_px", 0), both_yolo=False)
                             if check_comb_overlap(d["box"], h["box"], d["center"], h["center"]) or same_lobe or math.hypot(dx, dy) < 28.0:
                                 matched_existing = hid
                                 break
                             if hid not in used_hens:
                                 d_lost = math.hypot(dx, dy)
-                                reattach_lim = 75.0 if h["lost"] >= 2 else 52.0
+                                reattach_lim = min(68.0, 52.0 + pan_step_mag * 0.4) if h["lost"] >= 2 else 46.0
                                 if d_lost <= reattach_lim and d_lost < best_unmatched_dist:
                                     best_unmatched_dist = d_lost
                                     matched_existing = hid
@@ -347,58 +393,97 @@ class OpticalHenTracker:
                         self.hens[matched_existing]["box"] = list(d["box"])
                         self.hens[matched_existing]["center"] = tuple(d["center"])
                         self.hens[matched_existing]["lost"] = 0
+                        self.hens[matched_existing]["render_suppressed"] = False
                         self.hens[matched_existing]["last_seen_fidx"] = f_idx
                         self.hens[matched_existing]["hits"] = self.hens[matched_existing].get("hits", 0) + 1
                         self.hens[matched_existing]["conf"] = float(d.get("conf", self.hens[matched_existing].get("conf", 0.85)))
-                        if int(d.get("comb_px", 0)) > int(self.hens[matched_existing].get("comb_px", 0)):
-                            self.hens[matched_existing]["comb_px"] = int(d.get("comb_px", 0))
+                        self.hens[matched_existing]["ai_wx"] = dcx - self.cum_pan_x
+                        self.hens[matched_existing]["ai_wy"] = dcy - self.cum_pan_y
+                        self.hens[matched_existing]["ai_last_cx"] = float(dcx)
+                        self.hens[matched_existing]["ai_last_cy"] = float(dcy)
+                        self.hens[matched_existing]["ai_last_pan_x"] = self.cum_pan_x
+                        self.hens[matched_existing]["ai_last_pan_y"] = self.cum_pan_y
+                        if det_px > int(self.hens[matched_existing].get("comb_px", 0)):
+                            self.hens[matched_existing]["comb_px"] = det_px
+                        self.world_reid.pop_by_display_id(self.hens[matched_existing].get("display_id"))
                         continue
 
                     is_body = any(
-                        (abs(dcx - h["center"][0]) <= 12.0 and 6.0 <= (dcy - h["center"][1]) <= 16.0 and d.get("comb_px", 0) < 2)
+                        (abs(dcx - h["center"][0]) <= 12.0 and 6.0 <= (dcy - h["center"][1]) <= 16.0 and det_px < 2)
                         for h in self.hens.values() if h["lost"] <= 20
                     )
                     if is_body:
                         continue
 
+                    reid_candidate_indices.append(d_idx)
+
+                # Persistent World-Location + Neighbor-Anchor Re-ID for hens that hid or exited and came back!
+                reclaimed_pairs = self.world_reid.match_detections(
+                    reid_candidate_indices, fresh, self.hens, self.cum_pan_x, self.cum_pan_y, fw, fh
+                )
+                reclaimed_det_set = set()
+                for d_idx, rec in reclaimed_pairs:
+                    reclaimed_det_set.add(d_idx)
+                    d = fresh[d_idx]
+                    dcx, dcy = d["center"]
+                    hid = rec["hid"]
+                    self.hens[hid] = {
+                        "box": list(d["box"]),
+                        "center": (dcx, dcy),
+                        "lost": 0,
+                        "last_seen_fidx": f_idx,
+                        "hits": max(3, int(rec.get("hits", 2))),
+                        "comb_px": max(int(d.get("comb_px", 0)), int(rec.get("comb_px", 0))),
+                        "conf": float(d.get("conf", 0.85)),
+                        "display_id": rec["display_id"],
+                        "ai_wx": dcx - self.cum_pan_x,
+                        "ai_wy": dcy - self.cum_pan_y,
+                        "ai_last_cx": float(dcx),
+                        "ai_last_cy": float(dcy),
+                        "ai_last_pan_x": self.cum_pan_x,
+                        "ai_last_pan_y": self.cum_pan_y,
+                        "render_suppressed": False,
+                        "anchors": rec.get("anchors", []),
+                    }
+
+                tent_rad = min(88.0, 40.0 + pan_step_mag * 0.55)
+                for d_idx in reid_candidate_indices:
+                    if d_idx in reclaimed_det_set:
+                        continue
+                    d = fresh[d_idx]
+                    dcx, dcy = d["center"]
                     det_conf = float(d.get("conf", 0.0))
                     det_px = int(d.get("comb_px", 0))
-                    is_strong_comb = (det_conf != 0.55 and det_conf >= 0.42)
-
-                    def _allocate_or_reclaim_id():
-                        reclaimed_hid = None
-                        best_ret_dist = 95.0
-                        for r_hid, r_info in list(self.retired_hens.items()):
-                            if r_hid in self.hens:
-                                continue
-                            r_dist = math.hypot(dcx - r_info["center"][0], dcy - r_info["center"][1])
-                            if r_dist < best_ret_dist:
-                                best_ret_dist = r_dist
-                                reclaimed_hid = r_hid
-                        if reclaimed_hid is not None:
-                            disp = self.retired_hens[reclaimed_hid].get("display_id")
-                            del self.retired_hens[reclaimed_hid]
-                            return reclaimed_hid, disp
-                        hid_new = self.next_hen_number
-                        self.next_hen_number += 1
-                        return hid_new, None
+                    is_strong_comb = (det_conf != 0.55 and (
+                        (det_conf >= 0.48 and det_px >= 850)
+                        or (det_conf >= 0.42 and 12 <= dcx <= fw - 12 and 10 <= dcy <= fh - 10)
+                    ))
 
                     if is_strong_comb:
-                        hid, disp_id = _allocate_or_reclaim_id()
-                        self.hens[hid] = {
+                        hid_new = self.next_hen_number
+                        self.next_hen_number += 1
+                        self.hens[hid_new] = {
                             "box": list(d["box"]),
-                            "center": tuple(d["center"]),
+                            "center": (dcx, dcy),
                             "lost": 0,
                             "last_seen_fidx": f_idx,
                             "hits": 2,
                             "comb_px": det_px,
                             "conf": det_conf,
-                            "display_id": disp_id,
+                            "display_id": None,
+                            "ai_wx": dcx - self.cum_pan_x,
+                            "ai_wy": dcy - self.cum_pan_y,
+                            "ai_last_cx": float(dcx),
+                            "ai_last_cy": float(dcy),
+                            "ai_last_pan_x": self.cum_pan_x,
+                            "ai_last_pan_y": self.cum_pan_y,
+                            "render_suppressed": False,
+                            "anchors": [],
                         }
                         continue
 
                     best_tid = None
-                    best_tdist = 40.0
+                    best_tdist = tent_rad
                     for tid, tdata in self.tentative_hens.items():
                         tdist = math.hypot(dcx - tdata["center"][0], dcy - tdata["center"][1])
                         if tdist < best_tdist:
@@ -414,16 +499,25 @@ class OpticalHenTracker:
                         t["box"] = list(d["box"])
                         t["conf"] = det_conf
                         if t["hits"] >= 2:
-                            hid, disp_id = _allocate_or_reclaim_id()
-                            self.hens[hid] = {
+                            hid_new = self.next_hen_number
+                            self.next_hen_number += 1
+                            self.hens[hid_new] = {
                                 "box": list(d["box"]),
-                                "center": tuple(d["center"]),
+                                "center": (dcx, dcy),
                                 "lost": 0,
                                 "last_seen_fidx": f_idx,
                                 "hits": t["hits"],
                                 "comb_px": det_px,
                                 "conf": det_conf,
-                                "display_id": disp_id,
+                                "display_id": None,
+                                "ai_wx": dcx - self.cum_pan_x,
+                                "ai_wy": dcy - self.cum_pan_y,
+                                "ai_last_cx": float(dcx),
+                                "ai_last_cy": float(dcy),
+                                "ai_last_pan_x": self.cum_pan_x,
+                                "ai_last_pan_y": self.cum_pan_y,
+                                "render_suppressed": False,
+                                "anchors": [],
                             }
                             del self.tentative_hens[best_tid]
                     else:
@@ -444,11 +538,18 @@ class OpticalHenTracker:
                         if self.tentative_hens[tid]["lost"] >= 2:
                             del self.tentative_hens[tid]
 
-            # 3. Clean retirement with Re-ID memory
-            for r_hid in list(self.retired_hens.keys()):
-                if (f_idx - self.retired_hens[r_hid]["retired_at"]) > 50:
-                    del self.retired_hens[r_hid]
+            if fresh is not None:
+                self.ai_pan_dx = 0.0
+                self.ai_pan_dy = 0.0
 
+            # Refresh neighbor anchors on fresh active hens for drift-free future Re-ID
+            for hid, h in self.hens.items():
+                if h.get("display_id") is not None and h["lost"] <= 1:
+                    h["anchors"] = snapshot_neighbor_anchors(
+                        hid, h["center"][0], h["center"][1], self.hens
+                    )
+
+            # 3. Persistent Whole-Session Retirement (never forget numbered hens on exit or long occlusion)
             for hid in list(self.hens.keys()):
                 b = self.hens[hid]["box"]
                 cx, cy = self.hens[hid]["center"]
@@ -456,21 +557,25 @@ class OpticalHenTracker:
                     cx < 2 or cx > fw - 2 or cy < 2 or cy > fh - 2
                     or b[2] < 2 or b[0] > fw - 2 or b[3] < 2 or b[1] > fh - 2
                 )
-                firmly_offscreen = (cx < -8 or cx > fw + 8 or cy < -8 or cy > fh + 8)
-                lost_too_long = self.hens[hid]["lost"] > 15
+                lost_too_long = self.hens[hid]["lost"] > 12
                 if exited_screen or lost_too_long:
-                    if not firmly_offscreen:
-                        self.retired_hens[hid] = {
-                            "center": (cx, cy),
-                            "retired_at": f_idx,
-                            "display_id": self.hens[hid].get("display_id"),
-                        }
+                    if self.hens[hid].get("display_id") is not None:
+                        self.world_reid.archive(
+                            hid,
+                            self.hens[hid],
+                            self.cum_pan_x,
+                            self.cum_pan_y,
+                            f_idx,
+                            self.hens,
+                            reason="exited" if exited_screen else "lost",
+                        )
                     del self.hens[hid]
 
             # 4. Spatial deduplication before rendering
             candidate_hens = [
                 hid for hid, h in self.hens.items()
-                if (h["lost"] <= 1 or (h.get("hits", 0) >= 2 and h["lost"] <= 3))
+                if not h.get("render_suppressed", False)
+                and (h["lost"] <= 1 or (h.get("hits", 0) >= 2 and h["lost"] <= 3))
                 and (4 <= h["center"][0] <= fw - 4 and 4 <= h["center"][1] <= fh - 4)
                 and (min(fw - 1, int(h["box"][2])) - max(0, int(h["box"][0])) >= 4)
                 and (min(fh - 1, int(h["box"][3])) - max(0, int(h["box"][1])) >= 4)
@@ -496,8 +601,19 @@ class OpticalHenTracker:
                 if not overlap:
                     render_hens.append(hid)
 
+            # Filter geometrically renderable boxes BEFORE allocating new sequential display IDs
+            drawable_hens = []
+            for hid in render_hens:
+                b = self.hens[hid]["box"]
+                x1 = int(max(0, min(fw - 1, b[0])))
+                y1 = int(max(0, min(fh - 1, b[1])))
+                x2 = int(max(0, min(fw - 1, b[2])))
+                y2 = int(max(0, min(fh - 1, b[3])))
+                if x2 - x1 >= 4 and y2 - y1 >= 4:
+                    drawable_hens.append(hid)
+
             # Assign continuous sequential display numbers 1, 2, 3...n strictly when rendered
-            new_render_hids = [hid for hid in render_hens if self.hens[hid].get("display_id") is None]
+            new_render_hids = [hid for hid in drawable_hens if self.hens[hid].get("display_id") is None]
             if new_render_hids:
                 if fw < fh:
                     new_render_hids.sort(key=lambda hid: self.hens[hid]["center"][1])
@@ -506,20 +622,22 @@ class OpticalHenTracker:
                 for hid in new_render_hids:
                     self.hens[hid]["display_id"] = self.next_display_id
                     self.next_display_id += 1
+                for hid in new_render_hids:
+                    self.hens[hid]["anchors"] = snapshot_neighbor_anchors(
+                        hid, self.hens[hid]["center"][0], self.hens[hid]["center"][1], self.hens
+                    )
 
             self.max_total_hens = max(self.max_total_hens, self.next_display_id - 1)
-            render_hens.sort(key=lambda hid: self.hens[hid].get("display_id") or hid)
+            drawable_hens.sort(key=lambda hid: self.hens[hid].get("display_id") or hid)
 
             out_detections = []
-            for hid in render_hens:
+            for hid in drawable_hens:
                 d = self.hens[hid]
                 b = d["box"]
                 x1 = int(max(0, min(fw - 1, b[0])))
                 y1 = int(max(0, min(fh - 1, b[1])))
                 x2 = int(max(0, min(fw - 1, b[2])))
                 y2 = int(max(0, min(fh - 1, b[3])))
-                if x2 - x1 < 4 or y2 - y1 < 4:
-                    continue
                 disp_num = int(d.get("display_id") or hid)
                 out_detections.append({
                     "hen_number": disp_num,

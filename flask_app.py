@@ -1,4 +1,5 @@
 import os
+import sys
 import gc
 import math
 import uuid
@@ -402,18 +403,28 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
             allow_rescue_fallback=allow_rescue_fallback,
         )
 
-    # Shared lobe/neighbor geometry helper (defined once before video loop)
+    # Shared lobe/neighbor geometry + persistent world Re-ID helpers
+    _ai_b_dir = _this_dir if os.path.isdir(os.path.join(_this_dir, "app", "ai")) else os.path.join(_this_dir, "backend")
+    if _ai_b_dir not in sys.path:
+        sys.path.insert(0, _ai_b_dir)
     try:
         from app.ai.comb_detector import is_same_comb_lobe as _same_lobe
     except Exception:
         def _same_lobe(c1, c2, px1=0, px2=0, scale_factor=1.0, both_yolo=False):
             return False
+    from app.ai.world_reid import (
+        estimate_background_pan,
+        comb_red_evidence,
+        snapshot_neighbor_anchors,
+        WorldLocationRegistry,
+    )
 
     # Frame 0: Immediate comb seeding with ultra-fast ONNX model (< 200ms) on all environments
     disp0 = cv2.resize(sample_frame, (OUT_W, OUT_H), interpolation=cv2.INTER_LINEAR)
     hens = {}
     tentative_hens = {}
     retired_hens = {}
+    world_reid = WorldLocationRegistry(max_entries=500)
     next_id = 1
     next_display_id = 1
     next_tentative_id = 1
@@ -432,9 +443,9 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
             # Strip per-upload timestamp prefix so re-uploading the same video ALWAYS reuses deterministic cache
             canonical_base = re.sub(r'^upload_\d+_', '', clean_base)
             possible_cache_names = [
-                f"{canonical_base}_{f_size}_v22.json",
-                f"{clean_base}_{f_size}_v22.json",
-                f"{canonical_base}_v22.json",
+                f"{canonical_base}_{f_size}_v24.json",
+                f"{clean_base}_{f_size}_v24.json",
+                f"{canonical_base}_v24.json",
             ]
             cache_dirs = [
                 os.path.join(os.path.dirname(__file__), "cache_tracks"),
@@ -459,7 +470,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
             if video_cache is None:
                 primary_cache_dir = os.path.join(os.path.dirname(__file__), "cache_tracks")
                 os.makedirs(primary_cache_dir, exist_ok=True)
-                cache_path = os.path.join(primary_cache_dir, f"{canonical_base}_{f_size}_v22.json")
+                cache_path = os.path.join(primary_cache_dir, f"{canonical_base}_{f_size}_v24.json")
                 video_cache = {}
                 is_recording_cache = True
         except Exception as e:
@@ -517,14 +528,23 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
         for d in init_in_zone:
             hid = next_id
             next_id += 1
+            dcx, dcy = d["center"]
             hens[hid] = {
                 "box": list(d["box"]),
-                "center": tuple(d["center"]),
+                "center": (dcx, dcy),
                 "lost": 0,
                 "last_seen_fidx": 0,
                 "hits": 3,
                 "comb_px": int(d.get("comb_px", 0)),
                 "display_id": None,
+                "ai_wx": dcx,
+                "ai_wy": dcy,
+                "ai_last_cx": float(dcx),
+                "ai_last_cy": float(dcy),
+                "ai_last_pan_x": 0.0,
+                "ai_last_pan_y": 0.0,
+                "render_suppressed": False,
+                "anchors": [],
             }
     except Exception as e:
         print(f"[TRACKER Frame 0 Note] {e}")
@@ -602,12 +622,10 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
     start_wall = None
     cum_pan_x = 0.0
     cum_pan_y = 0.0
+    ai_pan_dx = 0.0
+    ai_pan_dy = 0.0
+    pan_pts = None
     pan_history = {0: (0.0, 0.0)}
-    pan_grid_pts = [
-        [OUT_W * gx, OUT_H * gy]
-        for gy in (0.25, 0.50, 0.75)
-        for gx in (0.20, 0.40, 0.60, 0.80)
-    ]
 
     try:
         while cap.isOpened():
@@ -652,18 +670,29 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
             display = cv2.resize(frame, (OUT_W, OUT_H), interpolation=cv2.INTER_LINEAR)
             gray = cv2.cvtColor(display, cv2.COLOR_BGR2GRAY)
 
-            # 1. Multi-point Lucas-Kanade Optical Flow on active hens, tentative hens, and global camera pan grid
+            # 1. Global background pan estimation + multi-point Lucas-Kanade Optical Flow propagation
             active_ids = [hid for hid, h in hens.items() if (f_idx - h.get("last_seen_fidx", f_idx)) <= 35]
             tent_ids = list(tentative_hens.keys())
             cam_dx, cam_dy = 0.0, 0.0
+            valid_pan = False
             if prev_gray is not None:
+                cam_dx, cam_dy, valid_pan, pan_pts = estimate_background_pan(prev_gray, gray, pan_pts)
+                if valid_pan:
+                    cum_pan_x += cam_dx
+                    cum_pan_y += cam_dy
+                    ai_pan_dx += cam_dx
+                    ai_pan_dy += cam_dy
+                pan_history[f_idx] = (cum_pan_x, cum_pan_y)
+                if len(pan_history) > 150:
+                    oldest_k = f_idx - 150
+                    for pk in list(pan_history.keys()):
+                        if pk < oldest_k:
+                            del pan_history[pk]
+
                 hen_shifts = {hid: [] for hid in active_ids}
                 tent_shifts = {tid: [] for tid in tent_ids}
                 pts_in = []
                 pt_map = []
-                for gx, gy in pan_grid_pts:
-                    pts_in.append([[gx, gy]])
-                    pt_map.append(("pan", 0))
                 for hid in active_ids:
                     cx, cy = hens[hid]["center"]
                     bw_box = hens[hid]["box"][2] - hens[hid]["box"][0]
@@ -683,66 +712,63 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                     pts_in.append([[tcx, tcy]])
                     pt_map.append(("tent", tid))
 
-                pts_in_arr = np.array(pts_in, dtype=np.float32)
-                lk_win = (21, 21)
-                lk_levels = 3
-                pts_out, status, _ = cv2.calcOpticalFlowPyrLK(
-                    prev_gray, gray, pts_in_arr, None,
-                    winSize=lk_win, maxLevel=lk_levels,
-                    criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 0.03)
-                )
-
-                pan_dxs, pan_dys = [], []
-                for i, (kind, key_id) in enumerate(pt_map):
-                    if status[i][0] == 1:
-                        dx = float(pts_out[i][0][0] - pts_in_arr[i][0][0])
-                        dy = float(pts_out[i][0][1] - pts_in_arr[i][0][1])
-                        if abs(dx) <= 45.0 and abs(dy) <= 45.0:
-                            if kind == "pan":
-                                pan_dxs.append(dx)
-                                pan_dys.append(dy)
-                            elif kind == "hen":
-                                hen_shifts[key_id].append((dx, dy))
-                            else:
-                                tent_shifts[key_id].append((dx, dy))
-
-                if pan_dxs:
-                    cam_dx = float(np.median(pan_dxs))
-                    cam_dy = float(np.median(pan_dys))
-                cum_pan_x += cam_dx
-                cum_pan_y += cam_dy
-                pan_history[f_idx] = (cum_pan_x, cum_pan_y)
-                if len(pan_history) > 150:
-                    oldest_k = f_idx - 150
-                    for pk in list(pan_history.keys()):
-                        if pk < oldest_k:
-                            del pan_history[pk]
+                if pts_in and float(np.std(gray)) >= 12.0 and float(np.std(prev_gray)) >= 12.0:
+                    pts_in_arr = np.array(pts_in, dtype=np.float32)
+                    pts_out, status, _ = cv2.calcOpticalFlowPyrLK(
+                        prev_gray, gray, pts_in_arr, None,
+                        winSize=(21, 21), maxLevel=3,
+                        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 10, 0.03)
+                    )
+                    for i, (kind, key_id) in enumerate(pt_map):
+                        if status[i][0] == 1:
+                            dx = float(pts_out[i][0][0] - pts_in_arr[i][0][0])
+                            dy = float(pts_out[i][0][1] - pts_in_arr[i][0][1])
+                            if abs(dx) <= 45.0 and abs(dy) <= 45.0:
+                                if kind == "hen":
+                                    hen_shifts[key_id].append((dx, dy))
+                                else:
+                                    tent_shifts[key_id].append((dx, dy))
 
                 pan_mag = math.hypot(cam_dx, cam_dy)
                 for hid, shifts in hen_shifts.items():
-                    if len(shifts) >= 1:
+                    if len(shifts) >= 1 and valid_pan:
                         mdx = float(np.median([s[0] for s in shifts]))
                         mdy = float(np.median([s[1] for s in shifts]))
                         # Prevent white vertical cage wires from pinning a panning comb box behind global camera pan
                         if pan_mag >= 0.4 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(3.8, pan_mag * 0.65):
                             mdx, mdy = cam_dx, cam_dy
-                    elif abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1:
+                    elif valid_pan and (abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1):
                         mdx, mdy = cam_dx, cam_dy
                     else:
                         continue
                     b = hens[hid]["box"]
-                    hens[hid]["box"] = [b[0] + mdx, b[1] + mdy, b[2] + mdx, b[3] + mdy]
-                    hens[hid]["center"] = (
-                        (hens[hid]["box"][0] + hens[hid]["box"][2]) / 2.0,
-                        (hens[hid]["box"][1] + hens[hid]["box"][3]) / 2.0
-                    )
+                    new_box = [b[0] + mdx, b[1] + mdy, b[2] + mdx, b[3] + mdy]
+                    ncx = (new_box[0] + new_box[2]) / 2.0
+                    ncy = (new_box[1] + new_box[3]) / 2.0
+                    # Clamp unconfirmed LK drift relative to AI-grounded world coordinate so boxes never climb tiers onto feathers
+                    awx = hens[hid].get("ai_wx")
+                    awy = hens[hid].get("ai_wy")
+                    if awx is not None and awy is not None:
+                        ref_x = awx + cum_pan_x
+                        ref_y = awy + cum_pan_y
+                        wdrift = math.hypot(ncx - ref_x, ncy - ref_y)
+                        if wdrift > 50.0:
+                            s_clamp = 50.0 / wdrift
+                            cl_cx = ref_x + (ncx - ref_x) * s_clamp
+                            cl_cy = ref_y + (ncy - ref_y) * s_clamp
+                            hw_b = (new_box[2] - new_box[0]) / 2.0
+                            hh_b = (new_box[3] - new_box[1]) / 2.0
+                            new_box = [cl_cx - hw_b, cl_cy - hh_b, cl_cx + hw_b, cl_cy + hh_b]
+                            ncx, ncy = cl_cx, cl_cy
+                    hens[hid]["box"] = new_box
+                    hens[hid]["center"] = (ncx, ncy)
 
                 for tid, shifts in tent_shifts.items():
-                    if len(shifts) >= 1:
+                    if len(shifts) >= 1 and valid_pan:
                         mdx, mdy = shifts[0]
                         if pan_mag >= 0.4 and math.hypot(mdx - cam_dx, mdy - cam_dy) > max(3.8, pan_mag * 0.65):
                             mdx, mdy = cam_dx, cam_dy
-                    elif abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1:
+                    elif valid_pan and (abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1):
                         mdx, mdy = cam_dx, cam_dy
                     else:
                         continue
@@ -753,7 +779,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                         (tentative_hens[tid]["box"][1] + tentative_hens[tid]["box"][3]) / 2.0
                     )
 
-                if abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1:
+                if valid_pan and (abs(cam_dx) > 0.1 or abs(cam_dy) > 0.1):
                     # Keep temporarily occluded hens panning smoothly with the camera instead of freezing behind
                     for hid, h_info in hens.items():
                         if hid not in hen_shifts:
@@ -763,9 +789,15 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                                 (h_info["box"][0] + h_info["box"][2]) / 2.0,
                                 (h_info["box"][1] + h_info["box"][3]) / 2.0,
                             )
-                    for r_info in retired_hens.values():
-                        rcx, rcy = r_info["center"]
-                        r_info["center"] = (rcx + cam_dx, rcy + cam_dy)
+
+                # Red-comb chromaticity guard on unconfirmed LK frames: hide & retire feather/wire drift promptly
+                for hid, h_info in hens.items():
+                    unconfirmed_age = f_idx - h_info.get("last_seen_fidx", f_idx)
+                    if unconfirmed_age >= 6 and not h_info.get("render_suppressed", False):
+                        red_px, _ = comb_red_evidence(display, h_info["box"], expand_px=8)
+                        if red_px < 12:
+                            h_info["render_suppressed"] = True
+                            h_info["lost"] += 2
 
             prev_gray = gray
 
@@ -827,12 +859,15 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
             if fresh is not None:
                 matched_dets = set()
                 used_hens = set()
+                pan_step_mag = math.hypot(ai_pan_dx, ai_pan_dy)
+                stage1_dist = min(68.0, 48.0 + pan_step_mag * 0.45)
+                stage1_wide = min(82.0, 60.0 + pan_step_mag * 0.55)
 
                 cands = []
                 for d_idx, d in enumerate(fresh):
                     dcx, dcy = d["center"]
                     for hid, h in hens.items():
-                        if (f_idx - h.get("last_seen_fidx", f_idx)) > 90:
+                        if (f_idx - h.get("last_seen_fidx", f_idx)) > 65:
                             continue
                         hx, hy = h["center"]
                         dist = math.hypot(dcx - hx, dcy - hy)
@@ -842,7 +877,7 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                         dx = abs(dcx - hx)
                         dy = abs(dcy - hy)
                         same_large_comb = (max_px >= 4800 and dx <= 70.0 and dy <= 82.0) or (max_px >= 2400 and dx <= 42.0 and dy <= 42.0)
-                        if is_ov or same_large_comb or dist <= 64.0 or (dist <= 82.0 and (iou >= 0.05 or max_px >= 2400)):
+                        if is_ov or same_large_comb or dist <= stage1_dist or (dist <= stage1_wide and (iou >= 0.05 or max_px >= 2400)):
                             cost = (1.0 - iou) * 0.35 + (dist / 85.0) * 0.65
                             cands.append((cost, d_idx, hid))
 
@@ -867,109 +902,155 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                         (hens[hid]["box"][1] + hens[hid]["box"][3]) / 2.0
                     )
                     hens[hid]["lost"] = 0
+                    hens[hid]["render_suppressed"] = False
                     hens[hid]["last_seen_fidx"] = f_idx
                     hens[hid]["hits"] = hens[hid].get("hits", 0) + 1
+                    hens[hid]["ai_wx"] = d["center"][0] - cum_pan_x
+                    hens[hid]["ai_wy"] = d["center"][1] - cum_pan_y
+                    hens[hid]["ai_last_cx"] = float(d["center"][0])
+                    hens[hid]["ai_last_cy"] = float(d["center"][1])
+                    hens[hid]["ai_last_pan_x"] = cum_pan_x
+                    hens[hid]["ai_last_pan_y"] = cum_pan_y
                     if int(d.get("comb_px", 0)) > int(hens[hid].get("comb_px", 0)):
                         hens[hid]["comb_px"] = int(d.get("comb_px", 0))
+                    world_reid.pop_by_display_id(hens[hid].get("display_id"))
 
                 for hid in hens:
                     if hid not in used_hens:
                         hens[hid]["lost"] += 1
 
-                # Stage 2: Register New Hens entering the zone
-                # Anti-duplicate & Anti-reboxing: NEVER put duplicate boxes on a hen that was already detected!
+                # Stage 2: Re-attach local active hens, Re-ID via persistent WorldLocationRegistry, then tentative/new
                 updated_tentative = set()
-                # Process new detections in spatial order (Left-to-Right or Top-to-Bottom)
                 fresh_indices = list(range(len(fresh)))
                 if OUT_W < OUT_H:
                     fresh_indices.sort(key=lambda idx: fresh[idx]["center"][1])
                 else:
                     fresh_indices.sort(key=lambda idx: fresh[idx]["center"][0])
 
+                reid_candidate_indices = []
                 for d_idx in fresh_indices:
                     d = fresh[d_idx]
                     if d_idx in matched_dets:
                         continue
                     dcx, dcy = d["center"]
+                    det_conf = float(d.get("conf", 0.0))
+                    det_px = int(d.get("comb_px", 0))
                     if not is_in_zone(dcx, dcy):
                         continue
-                    if not (8 <= dcx <= OUT_W - 8 and 10 <= dcy <= OUT_H - 10):
+                    border_x = 5 if (det_conf >= 0.25 and det_px >= 1100) else 8
+                    border_y = 6 if (det_conf >= 0.25 and det_px >= 1100) else 10
+                    if not (border_x <= dcx <= OUT_W - border_x and border_y <= dcy <= OUT_H - border_y):
                         continue
 
-                    # Anti-duplicate & Anti-reboxing without stealing distinct neighbor hens (45-75px apart)
+                    # Anti-duplicate & Anti-reboxing without stealing distinct neighbor hens
                     matched_existing = None
                     best_unmatched_dist = 1e9
                     for hid, h in hens.items():
-                        if (f_idx - h.get("last_seen_fidx", f_idx)) <= 90:
+                        if (f_idx - h.get("last_seen_fidx", f_idx)) <= 65:
                             dx = abs(dcx - h["center"][0])
                             dy = abs(dcy - h["center"][1])
-                            same_lobe = _same_lobe(d["center"], h["center"], d.get("comb_px", 0), h.get("comb_px", 0), both_yolo=False)
+                            same_lobe = _same_lobe(d["center"], h["center"], det_px, h.get("comb_px", 0), both_yolo=False)
                             if check_comb_overlap(d["box"], h["box"], d["center"], h["center"]) or same_lobe or math.hypot(dx, dy) < 28.0:
                                 matched_existing = hid
                                 break
-                            # Re-attach to an unmatched lost hen locally without stealing distinct neighbor hens
                             if hid not in used_hens:
                                 d_lost = math.hypot(dx, dy)
-                                reattach_lim = 75.0 if h["lost"] >= 2 else 52.0
+                                reattach_lim = min(68.0, 52.0 + pan_step_mag * 0.4) if h["lost"] >= 2 else 46.0
                                 if d_lost <= reattach_lim and d_lost < best_unmatched_dist:
                                     best_unmatched_dist = d_lost
                                     matched_existing = hid
                     if matched_existing is not None:
-                        # Re-attach to the existing hen! Keep original permanent ID!
                         used_hens.add(matched_existing)
                         hens[matched_existing]["box"] = list(d["box"])
-                        hens[matched_existing]["center"] = d["center"]
+                        hens[matched_existing]["center"] = tuple(d["center"])
                         hens[matched_existing]["lost"] = 0
+                        hens[matched_existing]["render_suppressed"] = False
                         hens[matched_existing]["last_seen_fidx"] = f_idx
                         hens[matched_existing]["hits"] = hens[matched_existing].get("hits", 0) + 1
-                        if int(d.get("comb_px", 0)) > int(hens[matched_existing].get("comb_px", 0)):
-                            hens[matched_existing]["comb_px"] = int(d.get("comb_px", 0))
+                        hens[matched_existing]["ai_wx"] = dcx - cum_pan_x
+                        hens[matched_existing]["ai_wy"] = dcy - cum_pan_y
+                        hens[matched_existing]["ai_last_cx"] = float(dcx)
+                        hens[matched_existing]["ai_last_cy"] = float(dcy)
+                        hens[matched_existing]["ai_last_pan_x"] = cum_pan_x
+                        hens[matched_existing]["ai_last_pan_y"] = cum_pan_y
+                        if det_px > int(hens[matched_existing].get("comb_px", 0)):
+                            hens[matched_existing]["comb_px"] = det_px
+                        world_reid.pop_by_display_id(hens[matched_existing].get("display_id"))
                         continue
 
-                    # Reject false proposals on the chicken's body below an already tracked comb (preserves lower-tier hens):
                     is_body = any(
-                        (abs(dcx - h["center"][0]) <= 12.0 and 6.0 <= (dcy - h["center"][1]) <= 16.0 and d.get("comb_px", 0) < 2)
+                        (abs(dcx - h["center"][0]) <= 12.0 and 6.0 <= (dcy - h["center"][1]) <= 16.0 and det_px < 2)
                         for h in hens.values() if h["lost"] <= 20
                     )
                     if is_body:
                         continue
 
-                    # Only genuine high-confidence YOLO detections promote immediately;
-                    # Rescue (c=0.55) and low-conf YOLO require 2 consistent adjacent hits so 1-frame bar/wire noise never overcounts.
+                    reid_candidate_indices.append(d_idx)
+
+                # Persistent World-Location + Neighbor-Anchor Re-ID: reclaims original IDs after hiding or panning back!
+                reclaimed_pairs = world_reid.match_detections(
+                    reid_candidate_indices, fresh, hens, cum_pan_x, cum_pan_y, OUT_W, OUT_H
+                )
+                reclaimed_det_set = set()
+                for d_idx, rec in reclaimed_pairs:
+                    reclaimed_det_set.add(d_idx)
+                    d = fresh[d_idx]
+                    dcx, dcy = d["center"]
+                    hid = rec["hid"]
+                    hens[hid] = {
+                        "box": list(d["box"]),
+                        "center": (dcx, dcy),
+                        "lost": 0,
+                        "last_seen_fidx": f_idx,
+                        "hits": max(3, int(rec.get("hits", 2))),
+                        "comb_px": max(int(d.get("comb_px", 0)), int(rec.get("comb_px", 0))),
+                        "display_id": rec["display_id"],
+                        "ai_wx": dcx - cum_pan_x,
+                        "ai_wy": dcy - cum_pan_y,
+                        "ai_last_cx": float(dcx),
+                        "ai_last_cy": float(dcy),
+                        "ai_last_pan_x": cum_pan_x,
+                        "ai_last_pan_y": cum_pan_y,
+                        "render_suppressed": False,
+                        "anchors": rec.get("anchors", []),
+                    }
+
+                tent_rad = min(90.0, 38.0 + pan_step_mag * 0.55)
+                for d_idx in reid_candidate_indices:
+                    if d_idx in reclaimed_det_set:
+                        continue
+                    d = fresh[d_idx]
+                    dcx, dcy = d["center"]
                     det_conf = float(d.get("conf", 0.0))
                     det_px = int(d.get("comb_px", 0))
-                    is_strong_comb = (det_conf != 0.55 and det_conf >= 0.42)
+                    is_strong_comb = (det_conf != 0.55 and (
+                        (det_conf >= 0.48 and det_px >= 850)
+                        or (det_conf >= 0.42 and 12 <= dcx <= OUT_W - 12 and 10 <= dcy <= OUT_H - 10)
+                    ))
                     if is_strong_comb:
-                        reclaimed_hid = None
-                        best_ret_dist = 95.0
-                        for r_hid, r_info in list(retired_hens.items()):
-                            if r_hid in hens:
-                                continue
-                            r_dist = math.hypot(d["center"][0] - r_info["center"][0], d["center"][1] - r_info["center"][1])
-                            if r_dist < best_ret_dist:
-                                best_ret_dist = r_dist
-                                reclaimed_hid = r_hid
-                        if reclaimed_hid is not None:
-                            hid = reclaimed_hid
-                            reclaimed_disp = retired_hens[reclaimed_hid].get("display_id")
-                            del retired_hens[reclaimed_hid]
-                        else:
-                            hid = next_id
-                            next_id += 1
-                            reclaimed_disp = None
+                        hid = next_id
+                        next_id += 1
                         hens[hid] = {
                             "box": list(d["box"]),
-                            "center": tuple(d["center"]),
+                            "center": (dcx, dcy),
                             "lost": 0,
                             "last_seen_fidx": f_idx,
                             "hits": 2,
                             "comb_px": det_px,
-                            "display_id": reclaimed_disp,
+                            "display_id": None,
+                            "ai_wx": dcx - cum_pan_x,
+                            "ai_wy": dcy - cum_pan_y,
+                            "ai_last_cx": float(dcx),
+                            "ai_last_cy": float(dcy),
+                            "ai_last_pan_x": cum_pan_x,
+                            "ai_last_pan_y": cum_pan_y,
+                            "render_suppressed": False,
+                            "anchors": [],
                         }
                         continue
 
                     best_tid = None
-                    best_tdist = 40.0
+                    best_tdist = tent_rad
                     for tid, tdata in tentative_hens.items():
                         tdist = math.hypot(dcx - tdata["center"][0], dcy - tdata["center"][1])
                         if tdist < best_tdist:
@@ -981,56 +1062,54 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                         t = tentative_hens[best_tid]
                         t["hits"] += 1
                         t["lost"] = 0
-                        t["center"] = d["center"]
+                        t["center"] = tuple(d["center"])
                         t["box"] = list(d["box"])
-                        # Confirm on 2 consistent hits -> keeps sequential IDs 1,2,3,4... strictly without skips
                         if t["hits"] >= 2:
-                            # Re-attach original sequential ID if the same hen briefly dipped out of view & returned
-                            reclaimed_hid = None
-                            best_ret_dist = 95.0
-                            for r_hid, r_info in list(retired_hens.items()):
-                                if r_hid in hens:
-                                    continue
-                                r_dist = math.hypot(d["center"][0] - r_info["center"][0], d["center"][1] - r_info["center"][1])
-                                if r_dist < best_ret_dist:
-                                    best_ret_dist = r_dist
-                                    reclaimed_hid = r_hid
-                            if reclaimed_hid is not None:
-                                hid = reclaimed_hid
-                                reclaimed_disp = retired_hens[reclaimed_hid].get("display_id")
-                                del retired_hens[reclaimed_hid]
-                            else:
-                                hid = next_id
-                                next_id += 1
-                                reclaimed_disp = None
+                            hid = next_id
+                            next_id += 1
                             hens[hid] = {
                                 "box": list(d["box"]),
-                                "center": d["center"],
+                                "center": (dcx, dcy),
                                 "lost": 0,
                                 "last_seen_fidx": f_idx,
                                 "hits": t["hits"],
-                                "comb_px": int(d.get("comb_px", 0)),
-                                "display_id": reclaimed_disp,
+                                "comb_px": det_px,
+                                "display_id": None,
+                                "ai_wx": dcx - cum_pan_x,
+                                "ai_wy": dcy - cum_pan_y,
+                                "ai_last_cx": float(dcx),
+                                "ai_last_cy": float(dcy),
+                                "ai_last_pan_x": cum_pan_x,
+                                "ai_last_pan_y": cum_pan_y,
+                                "render_suppressed": False,
+                                "anchors": [],
                             }
                             del tentative_hens[best_tid]
                     else:
-                        # All new proposals start as tentative; never instant promotion
                         tid = next_tentative_id
                         next_tentative_id += 1
                         tentative_hens[tid] = {
                             "box": list(d["box"]),
-                            "center": d["center"],
+                            "center": tuple(d["center"]),
                             "lost": 0,
                             "hits": 1
                         }
                         updated_tentative.add(tid)
 
-                # Clean tentative tracks that don't confirm cleanly across consecutive updates
                 for tid in list(tentative_hens.keys()):
                     if tid not in updated_tentative:
                         tentative_hens[tid]["lost"] += 1
                         if tentative_hens[tid]["lost"] >= 2:
                             del tentative_hens[tid]
+
+                ai_pan_dx = 0.0
+                ai_pan_dy = 0.0
+
+                for hid, h in hens.items():
+                    if h.get("display_id") is not None and h["lost"] <= 1:
+                        h["anchors"] = snapshot_neighbor_anchors(
+                            hid, h["center"][0], h["center"][1], hens
+                        )
 
             # 3. Dispatch crisp frame when AI worker is ready (live camera only)
             if is_live:
@@ -1041,32 +1120,32 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                             ai_frame_idx = f_idx
                             last_ai_sent_fidx = f_idx
 
-            # 4. Clean retirement with short Re-ID memory (prevents duplicate IDs when hen dips or shakes near border)
-            for r_hid in list(retired_hens.keys()):
-                if (f_idx - retired_hens[r_hid]["retired_at"]) > 210:
-                    del retired_hens[r_hid]
-
+            # 4. Persistent Whole-Session Retirement (never forget numbered hens on exit or occlusion)
             for hid in list(hens.keys()):
                 b = hens[hid]["box"]
                 cx, cy = hens[hid]["center"]
                 exited_screen = (cx < 2 or cx > OUT_W - 2 or cy < 2 or cy > OUT_H - 2 or
                                  b[2] < 2 or b[0] > OUT_W - 2 or b[3] < 2 or b[1] > OUT_H - 2)
-                firmly_offscreen = (cx < -8 or cx > OUT_W + 8 or cy < -8 or cy > OUT_H + 8)
-                lost_too_long = (f_idx - hens[hid].get("last_seen_fidx", f_idx)) > 90
+                lost_too_long = (f_idx - hens[hid].get("last_seen_fidx", f_idx)) > 65
                 if exited_screen or lost_too_long:
-                    if not firmly_offscreen:
-                        retired_hens[hid] = {
-                            "center": (cx, cy),
-                            "retired_at": f_idx,
-                            "display_id": hens[hid].get("display_id"),
-                        }
+                    if hens[hid].get("display_id") is not None:
+                        world_reid.archive(
+                            hid,
+                            hens[hid],
+                            cum_pan_x,
+                            cum_pan_y,
+                            f_idx,
+                            hens,
+                            reason="exited" if exited_screen else "lost",
+                        )
                     del hens[hid]
 
-            # 5. Visible hens: adaptive frame-age persistence so LK boxes bridge flickers without drifting onto feathers
-            stale_limit = max(16, min(24, ai_update_gap + 12))
+            # 5. Visible hens: tighter persistence + chromaticity check so drifted boxes never show
+            stale_limit = max(12, min(18, ai_update_gap + 9))
             candidate_hens = [
                 hid for hid, h in hens.items()
-                if (f_idx - h.get("last_seen_fidx", f_idx)) <= (stale_limit if h.get("hits", 0) >= 2 else min(10, ai_update_gap + 3)) and
+                if not h.get("render_suppressed", False) and
+                   (f_idx - h.get("last_seen_fidx", f_idx)) <= (stale_limit if h.get("hits", 0) >= 2 else min(8, ai_update_gap + 2)) and
                    (4 <= h["center"][0] <= OUT_W - 4 and 4 <= h["center"][1] <= OUT_H - 4) and
                    (min(OUT_W - 1, int(h["box"][2])) - max(0, int(h["box"][0])) >= 4) and
                    (min(OUT_H - 1, int(h["box"][3])) - max(0, int(h["box"][1])) >= 4)
@@ -1102,6 +1181,13 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                     continue
             skipped_renders = 0
 
+            # Filter drawable boxes BEFORE allocating new sequential display IDs so zero sequence gaps occur
+            render_hens = [
+                hid for hid in render_hens
+                if min(OUT_W - 1, int(hens[hid]["box"][2])) - max(0, int(hens[hid]["box"][0])) >= 4
+                and min(OUT_H - 1, int(hens[hid]["box"][3])) - max(0, int(hens[hid]["box"][1])) >= 4
+            ]
+
             # Assign strictly continuous 1, 2, 3...n display IDs ONLY when a comb is actually rendered on screen
             new_render_hids = [hid for hid in render_hens if hens[hid].get("display_id") is None]
             if new_render_hids:
@@ -1112,6 +1198,10 @@ def _sync_generate_frames(video_source, ref_settings=None, sid=None):
                 for hid in new_render_hids:
                     hens[hid]["display_id"] = next_display_id
                     next_display_id += 1
+                for hid in new_render_hids:
+                    hens[hid]["anchors"] = snapshot_neighbor_anchors(
+                        hid, hens[hid]["center"][0], hens[hid]["center"][1], hens
+                    )
 
             # Sort for stable rendering order by displayed sequential number
             render_hens.sort(key=lambda hid: hens[hid].get("display_id") or hid)

@@ -170,8 +170,8 @@ async def api_version():
     return {
         "status": "healthy",
         "version": settings.APP_VERSION,
-        "build": "egg_top_view_and_tracking_v23",
-        "deploy_time": "2026-12-30T22:20:00+05:30",
+        "build": "world_reid_tracking_v24",
+        "deploy_time": "2027-01-01T12:15:00+05:30",
     }
 
 

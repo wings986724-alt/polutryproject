@@ -340,6 +340,10 @@ def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, tar
                 if cy <= 2 or cy >= out_h - 2 or cx <= 2 or cx >= out_w - 2:
                     continue
 
+                # Suppress very weak floor-edge/ceiling wire glints while keeping crisp border combs
+                if (cy >= out_h * 0.945 or cy <= out_h * 0.025) and conf < 0.08 and comb_px < 800:
+                    continue
+
                 # Snapped comb box bounds in work_img coordinates
                 sx1 = max(0, int((cx - hw) / scale_x_det))
                 sy1 = max(0, int((cy - hh) / scale_y_det))
@@ -486,8 +490,9 @@ def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, tar
                 if p90_s >= 192.0 or s180_frac >= 0.20:
                     continue
 
-                # Reject small faint bar/wire specks behind cages while keeping small crisp real combs
-                if orig_px < 400:
+                # Reject small faint bar/wire specks & egg-wire shadows behind cages while keeping small crisp real combs
+                min_bright_rescue_px = 400
+                if orig_px < min_bright_rescue_px:
                     raw_med_fg = float(np.median(redness[ry:ry + rh, rx:rx + rw][roi_fg]))
                     if raw_med_fg < 34.0 or mean_s < 82.0:
                         continue
@@ -512,6 +517,16 @@ def extract_combs(f_img, model, conf_thresh=0.045, imgsz=480, target_w=None, tar
                 rsx2 = min(work_w, int((cx + hw) / scale_x_det))
                 rsy2 = min(work_h, int((cy + hh) / scale_y_det))
                 if rsx2 > rsx1 and rsy2 > rsy1:
+                    if orig_px < min_bright_rescue_px:
+                        sr_r = r_ch[rsy1:rsy2, rsx1:rsx2].astype(np.float32)
+                        sr_g = g_ch[rsy1:rsy2, rsx1:rsx2].astype(np.float32)
+                        sr_b = b_ch[rsy1:rsy2, rsx1:rsx2].astype(np.float32)
+                        strong_red_cnt = int(np.count_nonzero(
+                            (sr_r > 78.0) & ((sr_r - sr_g) >= 22.0) & ((sr_r - sr_b) >= 26.0) & (sr_r > sr_g * 1.18)
+                        ))
+                        box_mean_v = float(np.mean(v_ch[rsy1:rsy2, rsx1:rsx2]))
+                        if cy >= out_h * 0.80 and box_mean_v < 135.0 and strong_red_cnt < int(370 * (img_scale_orig ** 2)):
+                            continue
                     if _is_leg_foot_or_weak(
                         h_ch[rsy1:rsy2, rsx1:rsx2],
                         s_ch[rsy1:rsy2, rsx1:rsx2],
